@@ -2,12 +2,20 @@
 //!
 //! Strictly decoupled from rendering, UI, and I/O.
 
+pub mod analytic;
 pub mod error;
 pub mod market;
+pub mod math;
+pub mod portfolio;
 pub mod types;
 
+pub use analytic::{
+    price_option, price_portfolio, price_portfolio_at_market, reference_issuer_portfolio,
+    reference_market,
+};
 pub use error::DomainError;
 pub use market::{CashDividend, DividendSchedule, MarketData, YieldCurve};
+pub use portfolio::{AnalyticKind, Greeks, PortfolioSoA, RiskMetric};
 pub use types::{
     DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeToMaturity, Volatility,
 };
