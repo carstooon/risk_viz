@@ -8,3 +8,11 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+criterion = { workspace = true, features = ["html_reports"] }
+
+[[bench]]
+name = "analytic_bench"
+harness = false
