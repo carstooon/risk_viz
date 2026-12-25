@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
+use glam::Vec3;
 use risk_core::{
     AxisSpec, MarketData, PortfolioSoA, RiskMetric, RiskSurface, SurfaceAxes, TimeToMaturity,
     Volatility, evaluate_analytic_surface, reference_issuer_portfolio, reference_market,
@@ -434,6 +435,26 @@ impl RiskVizApp {
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
+        if self.state.show_ref_grid {
+            draw_3d_axis_labels(
+                ui,
+                rect,
+                &self.camera,
+                &self.surface,
+                self.state.axis_mode,
+                self.state.mesh_options.height_scale,
+                self.mesh.display_scale_abs,
+            );
+        }
+        draw_start_point_marker(
+            ui,
+            rect,
+            &self.camera,
+            &self.surface,
+            &self.base_market,
+            self.state,
+            self.mesh.display_scale_abs,
+        );
         draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale_abs);
     }
 }
@@ -572,6 +593,220 @@ fn draw_viewport_overlay(ui: &egui::Ui, rect: Rect, surface: &RiskSurface, scale
         egui::FontId::proportional(11.5),
         Color32::from_gray(145),
     );
+}
+
+/// Draws a dark translucent pill behind a 3D-projected label so text stays readable over any mesh.
+fn paint_pill_label(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    font: egui::FontId,
+    text_color: Color32,
+    bg_color: Color32,
+    border_color: Color32,
+) {
+    let galley = painter.layout_no_wrap(text.to_owned(), font, text_color);
+    let pad = Vec2::new(5.0, 2.0);
+    let box_rect = Rect::from_center_size(pos, galley.size() + pad * 2.0);
+    painter.rect_filled(box_rect, CornerRadius::same(4), bg_color);
+    painter.rect_stroke(
+        box_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, border_color),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(box_rect.min + pad, galley, text_color);
+}
+
+/// Projects numeric tick labels and bold axis-direction titles directly onto the 3D axes.
+fn draw_3d_axis_labels(
+    ui: &egui::Ui,
+    rect: Rect,
+    camera: &OrbitCamera,
+    surface: &RiskSurface,
+    axis_mode: AxisMode,
+    height_scale: f32,
+    scale_abs: f32,
+) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let bg = Color32::from_rgba_unmultiplied(12, 16, 24, 210);
+    let tick_font = egui::FontId::monospace(11.0);
+    let title_font = egui::FontId::proportional(13.0);
+
+    let x_col = Color32::from_rgb(248, 128, 118);
+    let z_col = Color32::from_rgb(92, 224, 212);
+    let y_col = Color32::from_rgb(250, 218, 102);
+
+    let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
+    let x_max = surface.x_axis.last().copied().unwrap_or(1.0);
+    let z_min = surface.y_axis.first().copied().unwrap_or(0.0);
+    let z_max = surface.y_axis.last().copied().unwrap_or(1.0);
+
+    // X-axis (Spot) ticks along z = -1.16
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let world = Vec3::new(-1.0 + 2.0 * frac, 0.0, -1.16);
+        let val = x_min + frac * (x_max - x_min);
+        if let Some(p) = camera.project_to_screen(world, rect) {
+            paint_pill_label(
+                &painter,
+                p,
+                &format!("{val:.0}"),
+                tick_font.clone(),
+                x_col,
+                bg,
+                Color32::from_rgba_unmultiplied(248, 128, 118, 90),
+            );
+        }
+    }
+    if let Some(p) = camera.project_to_screen(Vec3::new(1.26, 0.0, -1.0), rect) {
+        paint_pill_label(&painter, p, "Spot ->", title_font.clone(), x_col, bg, x_col);
+    }
+
+    // Z-axis (Vol or Time) ticks along x = -1.18
+    for i in 0..=4 {
+        let frac = i as f32 / 4.0;
+        let world = Vec3::new(-1.18, 0.0, -1.0 + 2.0 * frac);
+        let val = z_min + frac * (z_max - z_min);
+        let label = match axis_mode {
+            AxisMode::SpotVsVol => format!("{:.0}%", val * 100.0),
+            AxisMode::SpotVsTime => format!("{val:.2}y"),
+        };
+        if let Some(p) = camera.project_to_screen(world, rect) {
+            paint_pill_label(
+                &painter,
+                p,
+                &label,
+                tick_font.clone(),
+                z_col,
+                bg,
+                Color32::from_rgba_unmultiplied(92, 224, 212, 90),
+            );
+        }
+    }
+    let z_title = match axis_mode {
+        AxisMode::SpotVsVol => "Vol ->",
+        AxisMode::SpotVsTime => "Time ->",
+    };
+    if let Some(p) = camera.project_to_screen(Vec3::new(-1.0, 0.0, 1.26), rect) {
+        paint_pill_label(&painter, p, z_title, title_font.clone(), z_col, bg, z_col);
+    }
+
+    // Y-axis (Metric height): -scale, highlighted 0, +scale
+    let h = height_scale.max(0.1);
+    for (y_world, label, is_zero) in [
+        (-h, format!("-{scale_abs:.2}"), false),
+        (0.0, "0".to_owned(), true),
+        (h, format!("+{scale_abs:.2}"), false),
+    ] {
+        let world = Vec3::new(-1.14, y_world, -1.14);
+        if let Some(p) = camera.project_to_screen(world, rect) {
+            let (fg, pill_bg, border) = if is_zero {
+                (
+                    Color32::from_rgb(16, 20, 28),
+                    Color32::from_rgb(245, 247, 250),
+                    y_col,
+                )
+            } else {
+                (
+                    y_col,
+                    bg,
+                    Color32::from_rgba_unmultiplied(250, 218, 102, 110),
+                )
+            };
+            paint_pill_label(&painter, p, &label, tick_font.clone(), fg, pill_bg, border);
+        }
+    }
+    if let Some(p) = camera.project_to_screen(Vec3::new(-1.0, h * 1.28, -1.0), rect) {
+        paint_pill_label(
+            &painter,
+            p,
+            &format!("{} ^", surface.metric.label()),
+            title_font,
+            y_col,
+            bg,
+            y_col,
+        );
+    }
+}
+
+/// Projects a clear marker onto the 3D surface at the portfolio's reference starting point
+/// `(S0 = 100, Vol = 20%)` or `(S0 = 100, t = 0)` whenever it lies inside the current grid.
+fn draw_start_point_marker(
+    ui: &egui::Ui,
+    rect: Rect,
+    camera: &OrbitCamera,
+    surface: &RiskSurface,
+    base_market: &MarketData,
+    state: ScenarioState,
+    scale_abs: f32,
+) {
+    let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
+    let x_max = surface.x_axis.last().copied().unwrap_or(1.0);
+    let z_min = surface.y_axis.first().copied().unwrap_or(0.0);
+    let z_max = surface.y_axis.last().copied().unwrap_or(1.0);
+
+    let ref_x = base_market.spot.value() as f32;
+    let (ref_z, tag) = match state.axis_mode {
+        AxisMode::SpotVsVol => (base_market.flat_vol.value() as f32, "Start (100, 20%)"),
+        AxisMode::SpotVsTime => (0.0_f32, "Start (100, t=0)"),
+    };
+
+    if ref_x < x_min || ref_x > x_max || ref_z < z_min || ref_z > z_max {
+        return;
+    }
+
+    let fx = ((ref_x - x_min) / (x_max - x_min).max(1e-6)).clamp(0.0, 1.0);
+    let fz = ((ref_z - z_min) / (z_max - z_min).max(1e-6)).clamp(0.0, 1.0);
+    let raw_val = sample_surface(surface, fx, fz);
+    let signed_norm = (raw_val / scale_abs.max(1e-12)).clamp(-1.0, 1.0);
+
+    let world = Vec3::new(
+        -1.0 + 2.0 * fx,
+        signed_norm * state.mesh_options.height_scale,
+        -1.0 + 2.0 * fz,
+    );
+
+    if let Some(p) = camera.project_to_screen(world, rect) {
+        let painter = ui.painter().with_clip_rect(rect);
+        painter.circle_filled(p, 5.5, Color32::from_rgb(255, 232, 102));
+        painter.circle_stroke(p, 5.5, Stroke::new(1.8, Color32::from_rgb(16, 20, 28)));
+        paint_pill_label(
+            &painter,
+            egui::pos2(p.x, p.y - 18.0),
+            &format!("{tag}: {raw_val:+.2}"),
+            egui::FontId::monospace(11.0),
+            Color32::from_rgb(255, 240, 150),
+            Color32::from_rgba_unmultiplied(12, 16, 24, 220),
+            Color32::from_rgb(255, 232, 102),
+        );
+    }
+}
+
+/// Bilinearly samples a `RiskSurface` at normalized grid fractions `(fx, fz) in [0, 1]^2`.
+fn sample_surface(surface: &RiskSurface, fx: f32, fz: f32) -> f32 {
+    let nx = surface.nx();
+    let ny = surface.ny();
+    if nx < 2 || ny < 2 {
+        return 0.0;
+    }
+    let gx = fx * (nx - 1) as f32;
+    let gz = fz * (ny - 1) as f32;
+    #[allow(clippy::cast_sign_loss)]
+    let ix0 = (gx.floor() as usize).min(nx - 2);
+    #[allow(clippy::cast_sign_loss)]
+    let iz0 = (gz.floor() as usize).min(ny - 2);
+    let tx = gx - ix0 as f32;
+    let tz = gz - iz0 as f32;
+
+    let v00 = surface.get(ix0, iz0).unwrap_or(0.0);
+    let v10 = surface.get(ix0 + 1, iz0).unwrap_or(0.0);
+    let v01 = surface.get(ix0, iz0 + 1).unwrap_or(0.0);
+    let v11 = surface.get(ix0 + 1, iz0 + 1).unwrap_or(0.0);
+
+    let top = v00 + tx * (v10 - v00);
+    let bot = v01 + tx * (v11 - v01);
+    top + tz * (bot - top)
 }
 
 fn draw_portfolio_summary(ui: &mut egui::Ui) {

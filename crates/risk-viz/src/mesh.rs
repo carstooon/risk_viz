@@ -224,38 +224,59 @@ pub fn build_reference_grid(height_scale: f32) -> Vec<LineVertex> {
         });
     }
 
-    // Highlighted primary axes originating at (-1, 0, -1) for clear orientation:
+    // Highlighted primary axes originating at (-1, 0, -1) with tick notches and arrowheads
+    // pointing toward increasing values:
     // X (Spot): warm coral, Z (Vol/Time): teal, Y (Metric height): crisp gold
-    let x_color = [0.95, 0.42, 0.38, 0.90];
-    let z_color = [0.30, 0.82, 0.78, 0.90];
-    let y_color = [0.95, 0.82, 0.35, 0.90];
+    let x_color = [0.98, 0.46, 0.42, 0.95];
+    let z_color = [0.34, 0.86, 0.82, 0.95];
+    let y_color = [0.98, 0.84, 0.36, 0.95];
 
-    lines.push(LineVertex {
-        position: [-1.0, 0.0, -1.0],
-        color: x_color,
-    });
-    lines.push(LineVertex {
-        position: [1.12, 0.0, -1.0],
-        color: x_color,
-    });
+    let push_seg = |buf: &mut Vec<LineVertex>, a: [f32; 3], b: [f32; 3], color: [f32; 4]| {
+        buf.push(LineVertex { position: a, color });
+        buf.push(LineVertex { position: b, color });
+    };
 
-    lines.push(LineVertex {
-        position: [-1.0, 0.0, -1.0],
-        color: z_color,
-    });
-    lines.push(LineVertex {
-        position: [-1.0, 0.0, 1.12],
-        color: z_color,
-    });
+    // X-axis (Spot: small at -1 -> large at +1) + arrowhead + 5 tick notches
+    push_seg(&mut lines, [-1.0, 0.0, -1.0], [1.14, 0.0, -1.0], x_color);
+    push_seg(&mut lines, [1.14, 0.0, -1.0], [1.05, 0.0, -1.06], x_color);
+    push_seg(&mut lines, [1.14, 0.0, -1.0], [1.05, 0.0, -0.94], x_color);
+    for i in 0..=4 {
+        let t = -1.0 + 0.5 * i as f32;
+        push_seg(&mut lines, [t, 0.0, -1.0], [t, 0.0, -1.07], x_color);
+    }
 
-    lines.push(LineVertex {
-        position: [-1.0, -h, -1.0],
-        color: y_color,
-    });
-    lines.push(LineVertex {
-        position: [-1.0, h * 1.12, -1.0],
-        color: y_color,
-    });
+    // Z-axis (Vol/Time: small at -1 -> large at +1) + arrowhead + 5 tick notches
+    push_seg(&mut lines, [-1.0, 0.0, -1.0], [-1.0, 0.0, 1.14], z_color);
+    push_seg(&mut lines, [-1.0, 0.0, 1.14], [-1.06, 0.0, 1.05], z_color);
+    push_seg(&mut lines, [-1.0, 0.0, 1.14], [-0.94, 0.0, 1.05], z_color);
+    for i in 0..=4 {
+        let t = -1.0 + 0.5 * i as f32;
+        push_seg(&mut lines, [-1.0, 0.0, t], [-1.07, 0.0, t], z_color);
+    }
+
+    // Y-axis (Metric height: -scale .. 0 .. +scale) + arrowhead + -scale / 0 / +scale ticks
+    let y_top = h * 1.16;
+    push_seg(&mut lines, [-1.0, -h, -1.0], [-1.0, y_top, -1.0], y_color);
+    push_seg(
+        &mut lines,
+        [-1.0, y_top, -1.0],
+        [-1.05, y_top - 0.08, -1.05],
+        y_color,
+    );
+    push_seg(
+        &mut lines,
+        [-1.0, y_top, -1.0],
+        [-0.95, y_top - 0.08, -0.95],
+        y_color,
+    );
+    for y_tick in [-h, 0.0, h] {
+        push_seg(
+            &mut lines,
+            [-1.0, y_tick, -1.0],
+            [-1.08, y_tick, -1.08],
+            y_color,
+        );
+    }
 
     lines
 }

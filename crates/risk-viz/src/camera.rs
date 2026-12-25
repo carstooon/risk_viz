@@ -81,6 +81,28 @@ impl OrbitCamera {
         );
         proj * view
     }
+
+    /// Projects a 3D world-space point into 2D `egui` viewport coordinates.
+    ///
+    /// Returns `None` if the point lies behind the near plane (`w <= 0`).
+    pub fn project_to_screen(
+        &self,
+        world_pos: Vec3,
+        viewport: eframe::egui::Rect,
+    ) -> Option<eframe::egui::Pos2> {
+        let aspect = (viewport.width() / viewport.height().max(1.0)).max(0.05);
+        let clip = self.view_proj(aspect) * world_pos.extend(1.0);
+        if clip.w <= 1e-4 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !(0.0..=1.0).contains(&ndc.z) {
+            return None;
+        }
+        let sx = viewport.left() + (ndc.x * 0.5 + 0.5) * viewport.width();
+        let sy = viewport.top() + (0.5 - ndc.y * 0.5) * viewport.height();
+        Some(eframe::egui::pos2(sx, sy))
+    }
 }
 
 #[cfg(test)]
@@ -102,9 +124,13 @@ mod tests {
 
         let vp = cam.view_proj(16.0 / 9.0);
         assert!(vp.to_cols_array().iter().all(|v| v.is_finite()));
-        // Target should project to NDC (0, 0) in X/Y
-        let clip = vp * cam.target.extend(1.0);
-        assert!((clip.x / clip.w).abs() < 1e-5);
-        assert!((clip.y / clip.w).abs() < 1e-5);
+        // Target should project to the exact center of the viewport
+        let rect = eframe::egui::Rect::from_min_size(
+            eframe::egui::pos2(100.0, 50.0),
+            eframe::egui::vec2(800.0, 600.0),
+        );
+        let projected = cam.project_to_screen(cam.target, rect).unwrap();
+        assert!((projected.x - rect.center().x).abs() < 1e-3);
+        assert!((projected.y - rect.center().y).abs() < 1e-3);
     }
 }
