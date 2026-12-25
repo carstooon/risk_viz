@@ -8,3 +8,6 @@ workspace = true
 
 [dependencies]
 risk-core.workspace = true
+eframe.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
