@@ -1,0 +1,10 @@
+[package]
+name = "risk-viz"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+risk-core.workspace = true
