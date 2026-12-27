@@ -1,0 +1,518 @@
+//! Non-uniform `sinh`-stretched spatial grids and event-aligned backward time grids
+//! with automatic Rannacher damping steps.
+
+use crate::DomainError;
+
+const KNOT_TOL: f64 = 1e-12;
+
+/// Non-uniform 1D spot grid with precomputed 3-point finite-difference stencil weights.
+///
+/// Using a `sinh` coordinate transformation concentrates grid resolution around the strike
+/// or barrier without wasting nodes in the far tails, achieving second-order accuracy at much
+/// smaller node counts than uniform grids.
+#[derive(Debug, Clone)]
+pub struct SpatialGrid {
+    pub nodes: Vec<f64>,
+    pub cell_left: Vec<f64>,
+    pub cell_right: Vec<f64>,
+    // Interior 3-point central weights for first derivative dV/dS
+    pub d1_minus: Vec<f64>,
+    pub d1_zero: Vec<f64>,
+    pub d1_plus: Vec<f64>,
+    // Interior 3-point central weights for second derivative d^2V/dS^2
+    pub d2_minus: Vec<f64>,
+    pub d2_zero: Vec<f64>,
+    pub d2_plus: Vec<f64>,
+}
+
+impl SpatialGrid {
+    /// Builds a `sinh`-stretched grid over `[s_min, s_max]` clustered around `focus`.
+    ///
+    /// Endpoints `nodes[0] == s_min` and `nodes[num_nodes - 1] == s_max` are pinned exactly.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidGrid`] if bounds are invalid, `num_nodes < 5`,
+    /// or `stretch_factor <= 0.0`.
+    pub fn sinh_stretched(
+        s_min: f64,
+        s_max: f64,
+        focus: f64,
+        stretch_factor: f64,
+        num_nodes: usize,
+    ) -> Result<Self, DomainError> {
+        if !s_min.is_finite() || !s_max.is_finite() || !focus.is_finite() {
+            return Err(DomainError::InvalidGrid {
+                reason: "spatial grid bounds and focus must be finite",
+            });
+        }
+        if s_min < 0.0 || s_min >= s_max {
+            return Err(DomainError::InvalidGrid {
+                reason: "spatial grid requires 0 <= s_min < s_max",
+            });
+        }
+        if !stretch_factor.is_finite() || stretch_factor <= 0.0 {
+            return Err(DomainError::InvalidGrid {
+                reason: "stretch_factor must be strictly positive and finite",
+            });
+        }
+        if num_nodes < 5 {
+            return Err(DomainError::InvalidGrid {
+                reason: "spatial grid requires at least 5 nodes",
+            });
+        }
+
+        let focus = focus.clamp(s_min, s_max);
+        let c = (stretch_factor * (s_max - s_min)).max(1e-6);
+        let xi_min = ((s_min - focus) / c).asinh();
+        let xi_max = ((s_max - focus) / c).asinh();
+
+        let mut nodes = Vec::with_capacity(num_nodes);
+        let denom = (num_nodes - 1) as f64;
+        for i in 0..num_nodes {
+            if i == 0 {
+                nodes.push(s_min);
+            } else if i == num_nodes - 1 {
+                nodes.push(s_max);
+            } else {
+                let frac = (i as f64) / denom;
+                let xi = xi_min + frac * (xi_max - xi_min);
+                nodes.push(focus + c * xi.sinh());
+            }
+        }
+
+        // Verify strict monotonicity (guards against pathological tiny spacing).
+        for pair in nodes.windows(2) {
+            if pair[1] <= pair[0] {
+                return Err(DomainError::InvalidGrid {
+                    reason: "spatial grid nodes collapsed (increase stretch_factor or narrow domain)",
+                });
+            }
+        }
+
+        let mut cell_left = vec![0.0; num_nodes];
+        let mut cell_right = vec![0.0; num_nodes];
+        cell_left[0] = nodes[0];
+        cell_right[0] = f64::midpoint(nodes[0], nodes[1]);
+        for i in 1..num_nodes - 1 {
+            cell_left[i] = f64::midpoint(nodes[i - 1], nodes[i]);
+            cell_right[i] = f64::midpoint(nodes[i], nodes[i + 1]);
+        }
+        cell_left[num_nodes - 1] = f64::midpoint(nodes[num_nodes - 2], nodes[num_nodes - 1]);
+        cell_right[num_nodes - 1] = nodes[num_nodes - 1];
+
+        let mut d1_minus = vec![0.0; num_nodes];
+        let mut d1_zero = vec![0.0; num_nodes];
+        let mut d1_plus = vec![0.0; num_nodes];
+        let mut d2_minus = vec![0.0; num_nodes];
+        let mut d2_zero = vec![0.0; num_nodes];
+        let mut d2_plus = vec![0.0; num_nodes];
+
+        for i in 1..num_nodes - 1 {
+            let hm = nodes[i] - nodes[i - 1];
+            let hp = nodes[i + 1] - nodes[i];
+            let sum = hm + hp;
+            d1_minus[i] = -hp / (hm * sum);
+            d1_zero[i] = (hp - hm) / (hm * hp);
+            d1_plus[i] = hm / (hp * sum);
+
+            d2_minus[i] = 2.0 / (hm * sum);
+            d2_zero[i] = -2.0 / (hm * hp);
+            d2_plus[i] = 2.0 / (hp * sum);
+        }
+
+        Ok(Self {
+            nodes,
+            cell_left,
+            cell_right,
+            d1_minus,
+            d1_zero,
+            d1_plus,
+            d2_minus,
+            d2_zero,
+            d2_plus,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    #[inline]
+    pub fn s_min(&self) -> f64 {
+        self.nodes[0]
+    }
+
+    #[inline]
+    pub fn s_max(&self) -> f64 {
+        self.nodes[self.nodes.len() - 1]
+    }
+
+    /// Computes non-uniform 3-point `O(h^2)` first derivative `Delta = dV / dS` at all nodes.
+    pub fn compute_delta(&self, v: &[f64], out: &mut [f64]) {
+        let n = self.nodes.len();
+        debug_assert_eq!(v.len(), n);
+        debug_assert_eq!(out.len(), n);
+
+        // Left boundary: one-sided 3-point O(h^2)
+        let h0 = self.nodes[1] - self.nodes[0];
+        let h1 = self.nodes[2] - self.nodes[1];
+        let hs = h0 + h1;
+        out[0] = (-(2.0 * h0 + h1) / (h0 * hs)) * v[0] + (hs / (h0 * h1)) * v[1]
+            - (h0 / (h1 * hs)) * v[2];
+
+        for i in 1..n - 1 {
+            out[i] =
+                self.d1_minus[i] * v[i - 1] + self.d1_zero[i] * v[i] + self.d1_plus[i] * v[i + 1];
+        }
+
+        // Right boundary: one-sided 3-point O(h^2)
+        let hm = self.nodes[n - 1] - self.nodes[n - 2];
+        let h2 = self.nodes[n - 2] - self.nodes[n - 3];
+        let hsr = hm + h2;
+        out[n - 1] = (hm / (h2 * hsr)) * v[n - 3] - (hsr / (h2 * hm)) * v[n - 2]
+            + ((2.0 * hm + h2) / (hm * hsr)) * v[n - 1];
+    }
+
+    /// Computes non-uniform 3-point `O(h^2)` second derivative `Gamma = d^2V / dS^2` at all nodes.
+    pub fn compute_gamma(&self, v: &[f64], out: &mut [f64]) {
+        let n = self.nodes.len();
+        debug_assert_eq!(v.len(), n);
+        debug_assert_eq!(out.len(), n);
+
+        for i in 1..n - 1 {
+            out[i] =
+                self.d2_minus[i] * v[i - 1] + self.d2_zero[i] * v[i] + self.d2_plus[i] * v[i + 1];
+        }
+        // Boundary Gamma copied from adjacent interior node (linear payoff far-field is 0).
+        out[0] = out[1];
+        out[n - 1] = out[n - 2];
+    }
+
+    /// Piecewise-linear interpolation on the grid (clamped left, linearly extrapolated right).
+    #[inline]
+    pub fn interp_linear(&self, values: &[f64], s: f64) -> f64 {
+        let n = self.nodes.len();
+        if s <= self.nodes[0] {
+            return values[0];
+        }
+        if s >= self.nodes[n - 1] {
+            let slope = (values[n - 1] - values[n - 2]) / (self.nodes[n - 1] - self.nodes[n - 2]);
+            return values[n - 1] + slope * (s - self.nodes[n - 1]);
+        }
+        let idx = self.nodes.partition_point(|&xk| xk < s);
+        let i = idx.saturating_sub(1).min(n - 2);
+        let t = (s - self.nodes[i]) / (self.nodes[i + 1] - self.nodes[i]);
+        values[i] + t * (values[i + 1] - values[i])
+    }
+}
+
+/// Mandatory knot metadata attached to an event time in the backward [`TimeGrid`].
+#[derive(Debug, Clone, Default)]
+pub struct TimeKnot {
+    pub time: f64,
+    pub dividend_amount: Option<f64>,
+    pub is_discrete_barrier: bool,
+    pub snapshot_indices: Vec<usize>,
+}
+
+impl TimeKnot {
+    /// Returns `true` if the payoff/solution has a discontinuity at this knot requiring
+    /// Rannacher damping when stepping backward away from it.
+    #[inline]
+    pub fn is_discontinuity(&self, maturity: f64) -> bool {
+        (self.time - maturity).abs() <= KNOT_TOL
+            || self.dividend_amount.is_some()
+            || self.is_discrete_barrier
+    }
+}
+
+/// Single backward PDE step from `t_high` down to `t_low` with implicitness weight `theta`.
+///
+/// - `theta == 0.5`: Crank-Nicolson (`O(dt^2)`)
+/// - `theta == 1.0`: Implicit Euler (Rannacher damping step)
+#[derive(Debug, Clone, Copy)]
+pub struct TimeStep {
+    pub t_low: f64,
+    pub t_high: f64,
+    pub theta: f64,
+    /// Index into [`TimeGrid::knots`] reached at the end of this step (`t_low`).
+    /// `None` for intermediate grid steps with no events or snapshots.
+    pub end_knot: Option<usize>,
+}
+
+/// Event-aligned backward time discretization with automatic Rannacher damping.
+#[derive(Debug, Clone)]
+pub struct TimeGrid {
+    /// Sorted increasing knots covering `[t_start, maturity]`.
+    pub knots: Vec<TimeKnot>,
+    /// Backward steps ordered from `maturity` down to `t_start`.
+    pub steps: Vec<TimeStep>,
+}
+
+impl TimeGrid {
+    /// Constructs an event-aligned backward time grid from `t_start` to `maturity`.
+    ///
+    /// Every dividend ex-time, discrete barrier observation time, and requested snapshot time
+    /// inside `[t_start, maturity]` is hit exactly. Immediately backward from each discontinuity
+    /// (maturity, dividend, discrete barrier), `rannacher_half_steps` implicit Euler half-steps
+    /// (`theta = 1.0`) damp high-frequency Crank-Nicolson oscillations.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::InvalidGrid`] if `t_start > maturity` or time bounds are non-finite.
+    pub fn build(
+        t_start: f64,
+        maturity: f64,
+        dividends: &[(f64, f64)],
+        discrete_obs_times: &[f64],
+        snapshot_times: &[f64],
+        discretization: TimeDiscretization,
+    ) -> Result<Self, DomainError> {
+        if !t_start.is_finite() || !maturity.is_finite() || t_start > maturity + KNOT_TOL {
+            return Err(DomainError::InvalidGrid {
+                reason: "time grid requires finite t_start <= maturity",
+            });
+        }
+        let maturity = maturity.max(t_start);
+        let merged = collect_and_merge_knots(
+            t_start,
+            maturity,
+            dividends,
+            discrete_obs_times,
+            snapshot_times,
+        );
+        let steps = build_backward_steps(&merged, t_start, maturity, discretization);
+
+        Ok(Self {
+            knots: merged,
+            steps,
+        })
+    }
+
+    /// Returns the knot at exact `maturity` (the last knot in sorted order), if present.
+    #[inline]
+    pub fn maturity_knot(&self) -> Option<&TimeKnot> {
+        self.knots.last()
+    }
+}
+
+/// Time-stepping density and Rannacher damping parameters for [`TimeGrid::build`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeDiscretization {
+    pub steps_per_year: usize,
+    pub min_steps: usize,
+    pub rannacher_half_steps: usize,
+}
+
+fn collect_and_merge_knots(
+    t_start: f64,
+    maturity: f64,
+    dividends: &[(f64, f64)],
+    discrete_obs_times: &[f64],
+    snapshot_times: &[f64],
+) -> Vec<TimeKnot> {
+    let mut knots =
+        Vec::with_capacity(2 + dividends.len() + discrete_obs_times.len() + snapshot_times.len());
+    knots.push(TimeKnot {
+        time: t_start,
+        ..TimeKnot::default()
+    });
+    if maturity - t_start > KNOT_TOL {
+        knots.push(TimeKnot {
+            time: maturity,
+            ..TimeKnot::default()
+        });
+    }
+
+    for &(t, amt) in dividends {
+        if t >= t_start - KNOT_TOL && t <= maturity + KNOT_TOL {
+            knots.push(TimeKnot {
+                time: t.clamp(t_start, maturity),
+                dividend_amount: Some(amt),
+                ..TimeKnot::default()
+            });
+        }
+    }
+    for &t in discrete_obs_times {
+        if t >= t_start - KNOT_TOL && t <= maturity + KNOT_TOL {
+            knots.push(TimeKnot {
+                time: t.clamp(t_start, maturity),
+                is_discrete_barrier: true,
+                ..TimeKnot::default()
+            });
+        }
+    }
+    for (snap_idx, &t) in snapshot_times.iter().enumerate() {
+        if t >= t_start - KNOT_TOL && t <= maturity + KNOT_TOL {
+            knots.push(TimeKnot {
+                time: t.clamp(t_start, maturity),
+                snapshot_indices: vec![snap_idx],
+                ..TimeKnot::default()
+            });
+        }
+    }
+
+    knots.sort_by(|a, b| a.time.total_cmp(&b.time));
+    let mut merged: Vec<TimeKnot> = Vec::with_capacity(knots.len());
+    for knot in knots {
+        if let Some(last) = merged.last_mut()
+            && (knot.time - last.time).abs() <= KNOT_TOL
+        {
+            if let Some(amt) = knot.dividend_amount {
+                last.dividend_amount = Some(last.dividend_amount.unwrap_or(0.0) + amt);
+            }
+            last.is_discrete_barrier |= knot.is_discrete_barrier;
+            last.snapshot_indices.extend(knot.snapshot_indices);
+        } else {
+            merged.push(knot);
+        }
+    }
+    merged
+}
+
+fn build_backward_steps(
+    merged: &[TimeKnot],
+    t_start: f64,
+    maturity: f64,
+    disc: TimeDiscretization,
+) -> Vec<TimeStep> {
+    let total_span = maturity - t_start;
+    if total_span <= KNOT_TOL || merged.len() < 2 {
+        return Vec::new();
+    }
+
+    let effective_rate =
+        (disc.steps_per_year as f64).max((disc.min_steps as f64) / total_span.max(1e-9));
+    let rannacher_pairs = disc.rannacher_half_steps / 2;
+
+    let mut steps = Vec::new();
+    for seg_idx in (0..merged.len() - 1).rev() {
+        let t_lo = merged[seg_idx].time;
+        let t_hi = merged[seg_idx + 1].time;
+        let seg_len = t_hi - t_lo;
+        #[allow(clippy::cast_sign_loss)]
+        let n_sub = ((seg_len * effective_rate).ceil().max(1.0)) as usize;
+        let dt = seg_len / (n_sub as f64);
+
+        let apply_rannacher =
+            disc.rannacher_half_steps > 0 && merged[seg_idx + 1].is_discontinuity(maturity);
+        let damp_regular_steps = if apply_rannacher {
+            rannacher_pairs.max(1).min(n_sub)
+        } else {
+            0
+        };
+
+        for k in 0..n_sub {
+            let hi = t_hi - (k as f64) * dt;
+            let lo = if k + 1 == n_sub {
+                t_lo
+            } else {
+                t_hi - ((k + 1) as f64) * dt
+            };
+            let is_last_in_seg = k + 1 == n_sub;
+
+            if k < damp_regular_steps {
+                let mid = f64::midpoint(lo, hi);
+                steps.push(TimeStep {
+                    t_low: mid,
+                    t_high: hi,
+                    theta: 1.0,
+                    end_knot: None,
+                });
+                steps.push(TimeStep {
+                    t_low: lo,
+                    t_high: mid,
+                    theta: 1.0,
+                    end_knot: if is_last_in_seg { Some(seg_idx) } else { None },
+                });
+            } else {
+                steps.push(TimeStep {
+                    t_low: lo,
+                    t_high: hi,
+                    theta: 0.5,
+                    end_knot: if is_last_in_seg { Some(seg_idx) } else { None },
+                });
+            }
+        }
+    }
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spatial_grid_stencils_are_exact_on_quadratics_and_cluster_around_focus() {
+        let grid = SpatialGrid::sinh_stretched(0.0, 400.0, 100.0, 0.15, 81).unwrap();
+        assert_eq!(grid.s_min(), 0.0);
+        assert_eq!(grid.s_max(), 400.0);
+
+        // Spacing near focus (100) must be substantially finer than near S_max (400).
+        let mid_idx = grid.nodes.partition_point(|&s| s < 100.0);
+        let h_focus = grid.nodes[mid_idx + 1] - grid.nodes[mid_idx];
+        let h_tail = grid.nodes[80] - grid.nodes[79];
+        assert!(h_focus * 3.0 < h_tail, "h_focus={h_focus}, h_tail={h_tail}");
+
+        let f = |s: f64| 0.02 * s * s - 1.5 * s + 7.0;
+        let v: Vec<f64> = grid.nodes.iter().map(|&s| f(s)).collect();
+        let mut delta = vec![0.0; grid.len()];
+        let mut gamma = vec![0.0; grid.len()];
+        grid.compute_delta(&v, &mut delta);
+        grid.compute_gamma(&v, &mut gamma);
+
+        for i in 0..grid.len() {
+            let expected_d = 0.04 * grid.nodes[i] - 1.5;
+            assert!(
+                (delta[i] - expected_d).abs() < 1e-10,
+                "delta exactness failed at i={i}: got {}, expected {expected_d}",
+                delta[i]
+            );
+            assert!(
+                (gamma[i] - 0.04).abs() < 1e-10,
+                "gamma exactness failed at i={i}: got {}",
+                gamma[i]
+            );
+        }
+    }
+
+    #[test]
+    fn time_grid_hits_events_and_places_rannacher_steps() {
+        let divs = [(0.25, 2.0), (0.75, 2.0)];
+        let obs = [0.50, 1.00];
+        let snaps = [0.0, 0.25, 0.60, 1.0];
+        let tg = TimeGrid::build(
+            0.0,
+            1.0,
+            &divs,
+            &obs,
+            &snaps,
+            TimeDiscretization {
+                steps_per_year: 40,
+                min_steps: 20,
+                rannacher_half_steps: 4,
+            },
+        )
+        .unwrap();
+
+        // First 4 backward steps after maturity must be implicit Euler (theta = 1.0)
+        assert!(tg.steps.len() > 20);
+        for s in &tg.steps[..4] {
+            assert_eq!(s.theta, 1.0);
+        }
+        // Final step reaches knot 0 at t = 0.0
+        let last = tg.steps.last().unwrap();
+        assert!((last.t_low - 0.0).abs() < 1e-12);
+        assert_eq!(last.end_knot, Some(0));
+
+        // Merged knot at t=1.0 should carry both discrete barrier and snapshot index 3
+        let mat_k = tg.maturity_knot().unwrap();
+        assert!(mat_k.is_discrete_barrier);
+        assert_eq!(mat_k.snapshot_indices, vec![3]);
+    }
+}

@@ -1,0 +1,303 @@
+//! Tridiagonal Thomas solver (`O(N_S)`) and monotone cubic Hermite (PCHIP) interpolation.
+//!
+//! Both routines reuse caller-provided scratch buffers so inner PDE loops run with zero
+//! heap allocations.
+
+use crate::DomainError;
+
+const MIN_PIVOT: f64 = 1e-15;
+
+/// Reusable scratch buffers for the tridiagonal Thomas algorithm.
+#[derive(Debug, Clone, Default)]
+pub struct ThomasWorkspace {
+    c_prime: Vec<f64>,
+    d_prime: Vec<f64>,
+}
+
+impl ThomasWorkspace {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_len(&mut self, n: usize) {
+        if self.c_prime.len() < n {
+            self.c_prime.resize(n, 0.0);
+        }
+        if self.d_prime.len() < n {
+            self.d_prime.resize(n, 0.0);
+        }
+    }
+}
+
+/// Solves a tridiagonal linear system `A x = rhs` using the Thomas algorithm in `O(n)` time.
+///
+/// Indexing convention:
+/// - `diag[i]` is the main diagonal `A_{i,i}` for `i = 0..n`.
+/// - `lower[i]` is the subdiagonal `A_{i,i-1}` for `i = 1..n` (`lower[0]` is ignored).
+/// - `upper[i]` is the superdiagonal `A_{i,i+1}` for `i = 0..n-1` (`upper[n-1]` is ignored).
+///
+/// # Errors
+/// Returns [`DomainError::PdeFailure`] if slice lengths mismatch, `n == 0`, or a near-zero /
+/// non-finite pivot is encountered.
+pub fn solve_tridiagonal(
+    lower: &[f64],
+    diag: &[f64],
+    upper: &[f64],
+    rhs: &[f64],
+    out: &mut [f64],
+    ws: &mut ThomasWorkspace,
+) -> Result<(), DomainError> {
+    let n = diag.len();
+    if n == 0 || lower.len() != n || upper.len() != n || rhs.len() != n || out.len() != n {
+        return Err(DomainError::PdeFailure {
+            reason: "tridiagonal system dimension mismatch or empty system",
+        });
+    }
+
+    ws.ensure_len(n);
+    let c_prime = &mut ws.c_prime[..n];
+    let d_prime = &mut ws.d_prime[..n];
+
+    let pivot0 = diag[0];
+    if !pivot0.is_finite() || pivot0.abs() < MIN_PIVOT {
+        return Err(DomainError::PdeFailure {
+            reason: "near-zero or non-finite initial pivot in Thomas solver",
+        });
+    }
+
+    if n == 1 {
+        let x0 = rhs[0] / pivot0;
+        if !x0.is_finite() {
+            return Err(DomainError::PdeFailure {
+                reason: "non-finite solution in 1x1 tridiagonal solve",
+            });
+        }
+        out[0] = x0;
+        return Ok(());
+    }
+
+    c_prime[0] = upper[0] / pivot0;
+    d_prime[0] = rhs[0] / pivot0;
+
+    // Forward elimination
+    for i in 1..n {
+        let denom = diag[i] - lower[i] * c_prime[i - 1];
+        if !denom.is_finite() || denom.abs() < MIN_PIVOT {
+            return Err(DomainError::PdeFailure {
+                reason: "near-zero or non-finite pivot during Thomas forward sweep",
+            });
+        }
+        let inv_denom = 1.0 / denom;
+        if i < n - 1 {
+            c_prime[i] = upper[i] * inv_denom;
+        }
+        d_prime[i] = (rhs[i] - lower[i] * d_prime[i - 1]) * inv_denom;
+    }
+
+    // Back substitution
+    out[n - 1] = d_prime[n - 1];
+    for i in (0..n - 1).rev() {
+        out[i] = d_prime[i] - c_prime[i] * out[i + 1];
+    }
+
+    Ok(())
+}
+
+/// Computes Fritsch-Carlson / Brodlie monotone cubic Hermite (PCHIP) slopes on strictly
+/// increasing non-uniform knots `xs` and values `ys`.
+///
+/// Monotonicity prevents spurious oscillations and negative option prices when mapping
+/// `V(S, t_i^-) = V(S - D_i, t_i^+)` across discrete cash dividends near sharp barrier or
+/// digital cliffs.
+pub fn pchip_slopes(xs: &[f64], ys: &[f64], slopes: &mut [f64]) {
+    let n = xs.len();
+    debug_assert_eq!(n, ys.len());
+    debug_assert_eq!(n, slopes.len());
+
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        slopes[0] = 0.0;
+        return;
+    }
+    if n == 2 {
+        let d = (ys[1] - ys[0]) / (xs[1] - xs[0]);
+        slopes[0] = d;
+        slopes[1] = d;
+        return;
+    }
+
+    // Interior nodes: weighted harmonic mean when adjacent secants share the same sign.
+    for i in 1..n - 1 {
+        let h0 = xs[i] - xs[i - 1];
+        let h1 = xs[i + 1] - xs[i];
+        let d0 = (ys[i] - ys[i - 1]) / h0;
+        let d1 = (ys[i + 1] - ys[i]) / h1;
+        if d0 * d1 <= 0.0 {
+            slopes[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h1 + h0;
+            let w2 = h1 + 2.0 * h0;
+            slopes[i] = (w1 + w2) / (w1 / d0 + w2 / d1);
+        }
+    }
+
+    // Endpoints: non-centered three-point shape-preserving formula (standard PCHIP rule).
+    let h0 = xs[1] - xs[0];
+    let h1 = xs[2] - xs[1];
+    let d0 = (ys[1] - ys[0]) / h0;
+    let d1 = (ys[2] - ys[1]) / h1;
+    slopes[0] = pchip_endpoint_slope(h0, h1, d0, d1);
+
+    let hn = xs[n - 1] - xs[n - 2];
+    let hm = xs[n - 2] - xs[n - 3];
+    let dn = (ys[n - 1] - ys[n - 2]) / hn;
+    let dm = (ys[n - 2] - ys[n - 3]) / hm;
+    slopes[n - 1] = pchip_endpoint_slope(hn, hm, dn, dm);
+}
+
+#[inline]
+fn pchip_endpoint_slope(h_edge: f64, h_next: f64, d_edge: f64, d_next: f64) -> f64 {
+    if d_edge == 0.0 {
+        return 0.0;
+    }
+    let d = ((2.0 * h_edge + h_next) * d_edge - h_edge * d_next) / (h_edge + h_next);
+    if d.signum() != d_edge.signum() {
+        0.0
+    } else if d_edge.signum() != d_next.signum() && d.abs() > 3.0 * d_edge.abs() {
+        3.0 * d_edge
+    } else {
+        d
+    }
+}
+
+/// Evaluates the PCHIP interpolant at `x` given precomputed `slopes` from [`pchip_slopes`].
+///
+/// Outside `[xs[0], xs[n-1]]`, values clamp flatly at the left endpoint and extrapolate linearly
+/// at the right endpoint (suitable for equity option far-field behavior).
+#[inline]
+pub fn pchip_eval(xs: &[f64], ys: &[f64], slopes: &[f64], x: f64) -> f64 {
+    let n = xs.len();
+    debug_assert!(n >= 2);
+
+    if x <= xs[0] {
+        return ys[0];
+    }
+    if x >= xs[n - 1] {
+        let slope = (ys[n - 1] - ys[n - 2]) / (xs[n - 1] - xs[n - 2]);
+        return ys[n - 1] + slope * (x - xs[n - 1]);
+    }
+
+    let idx = xs.partition_point(|&xk| xk < x);
+    let i = idx.saturating_sub(1).min(n - 2);
+    let h = xs[i + 1] - xs[i];
+    let t = (x - xs[i]) / h;
+    let t2 = t * t;
+    let t3 = t2 * t;
+
+    // Cubic Hermite basis functions
+    let h00 = 2.0 * t3 - 3.0 * t2 + 1.0;
+    let h10 = t3 - 2.0 * t2 + t;
+    let h01 = -2.0 * t3 + 3.0 * t2;
+    let h11 = t3 - t2;
+
+    h00 * ys[i] + h10 * h * slopes[i] + h01 * ys[i + 1] + h11 * h * slopes[i + 1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thomas_solver_reproduces_known_solution_and_reuses_workspace() {
+        let n = 64;
+        let x_true: Vec<f64> = (0..n).map(|i| ((i as f64) * 0.17).sin() + 1.5).collect();
+        let mut lower = vec![0.0; n];
+        let mut diag = vec![0.0; n];
+        let mut upper = vec![0.0; n];
+        let mut rhs = vec![0.0; n];
+
+        for i in 0..n {
+            diag[i] = 4.0 + 0.1 * (i as f64);
+            if i > 0 {
+                lower[i] = -1.2;
+            }
+            if i + 1 < n {
+                upper[i] = -0.8;
+            }
+        }
+        for i in 0..n {
+            let mut sum = diag[i] * x_true[i];
+            if i > 0 {
+                sum += lower[i] * x_true[i - 1];
+            }
+            if i + 1 < n {
+                sum += upper[i] * x_true[i + 1];
+            }
+            rhs[i] = sum;
+        }
+
+        let mut ws = ThomasWorkspace::new();
+        let mut out = vec![0.0; n];
+        solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut out, &mut ws).unwrap();
+
+        for i in 0..n {
+            assert!(
+                (out[i] - x_true[i]).abs() < 1e-12,
+                "Thomas mismatch at {i}: got {}, expected {}",
+                out[i],
+                x_true[i]
+            );
+        }
+
+        // Singular matrix returns Err
+        let bad_diag = vec![0.0; 3];
+        let mut bad_out = vec![0.0; 3];
+        assert!(
+            solve_tridiagonal(
+                &[0.0, 0.0, 0.0],
+                &bad_diag,
+                &[0.0, 0.0, 0.0],
+                &[1.0, 1.0, 1.0],
+                &mut bad_out,
+                &mut ws
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn pchip_preserves_monotonicity_near_step_and_matches_smooth_quadratic() {
+        // Step-like profile representing a Digital payoff cliff: must never overshoot [0, 1].
+        let xs = [0.0, 40.0, 80.0, 94.0, 95.0, 96.0, 110.0, 150.0];
+        let ys = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
+        let mut slopes = vec![0.0; xs.len()];
+        pchip_slopes(&xs, &ys, &mut slopes);
+
+        for k in 0..=300 {
+            let x = 150.0 * f64::from(k) / 300.0;
+            let v = pchip_eval(&xs, &ys, &slopes, x);
+            assert!(
+                (-1e-14..=1.0 + 1e-14).contains(&v),
+                "PCHIP overshoot at x={x}: v={v}"
+            );
+        }
+
+        // Non-uniform quadratic function f(x) = 0.01 x^2 + 0.3 x + 2.0
+        let xq = [0.0, 1.0, 2.5, 5.0, 8.2, 12.0];
+        let f = |x: f64| 0.01 * x * x + 0.3 * x + 2.0;
+        let yq: Vec<f64> = xq.iter().map(|&x| f(x)).collect();
+        let mut sq = vec![0.0; xq.len()];
+        pchip_slopes(&xq, &yq, &mut sq);
+
+        for x in [0.4, 1.7, 3.8, 6.6, 10.1] {
+            let got = pchip_eval(&xq, &yq, &sq, x);
+            let expected = f(x);
+            assert!(
+                (got - expected).abs() < 1e-2,
+                "PCHIP quadratic error at x={x}: got {got}, expected {expected}"
+            );
+        }
+    }
+}

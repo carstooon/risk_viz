@@ -7,16 +7,49 @@ use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use glam::Vec3;
 use risk_core::{
-    Greeks, MarketData, NonNegativeAxis, PortfolioSoA, PositiveAxis, Rate, RiskMetric, RiskSurface,
-    SurfaceAxes, TimeAdvance, Volatility, evaluate_analytic_surface, price_portfolio_at_market,
+    DividendPolicy, Greeks, MarketData, NonNegativeAxis, PdeConfig, Portfolio, PositiveAxis, Rate,
+    RiskMetric, RiskSurface, SurfaceAxes, TimeAdvance, Volatility, evaluate_analytic_surface,
+    evaluate_pde_surface, price_portfolio_at_market, price_portfolio_pde_at_market,
     reference_market,
 };
 
 use crate::camera::OrbitCamera;
 use crate::colormap::{diverging_rgb, to_color32};
 use crate::mesh::{MeshOptions, SurfaceMesh, build_surface_mesh};
-use crate::portfolio_manager::PortfolioManager;
+use crate::portfolio_manager::{PortfolioManager, PortfolioPreset};
 use crate::renderer::{CameraUniform, SurfacePaintCallback};
+
+/// Pricing engine selection (`PDE` supports all M3 exotics & exact cash dividends).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PricingEngine {
+    Pde,
+    Analytic,
+}
+
+/// PDE grid resolution preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PdeQuality {
+    Interactive,
+    Accurate,
+}
+
+/// Left-tail discrete cash dividend convention exposed in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DividendTailMode {
+    FlooredCash,
+    ProportionalTail,
+}
+
+impl DividendTailMode {
+    fn to_policy(self) -> DividendPolicy {
+        match self {
+            Self::FlooredCash => DividendPolicy::FlooredCash,
+            Self::ProportionalTail => DividendPolicy::ProportionalTail {
+                threshold_multiple: 2.0,
+            },
+        }
+    }
+}
 
 /// Interactive axis layout mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +61,9 @@ enum AxisMode {
 /// Scenario parameters whose changes require re-evaluating the `risk-core` surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ComputeParams {
+    engine: PricingEngine,
+    pde_quality: PdeQuality,
+    dividend_tail: DividendTailMode,
     metric: RiskMetric,
     axis_mode: AxisMode,
     spot_min: f64,
@@ -41,10 +77,23 @@ struct ComputeParams {
     grid_steps: usize,
 }
 
+impl ComputeParams {
+    fn pde_config(self) -> PdeConfig {
+        let base = match self.pde_quality {
+            PdeQuality::Interactive => PdeConfig::interactive(),
+            PdeQuality::Accurate => PdeConfig::accurate(),
+        };
+        base.with_dividend_policy(self.dividend_tail.to_policy())
+    }
+}
+
 impl Default for ComputeParams {
     fn default() -> Self {
         Self {
-            metric: RiskMetric::Vanna,
+            engine: PricingEngine::Pde,
+            pde_quality: PdeQuality::Interactive,
+            dividend_tail: DividendTailMode::FlooredCash,
+            metric: RiskMetric::Gamma,
             axis_mode: AxisMode::SpotVsVol,
             spot_min: 70.0,
             spot_max: 130.0,
@@ -52,7 +101,7 @@ impl Default for ComputeParams {
             vol_max_pct: 45.0,
             fixed_vol_pct: 20.0,
             time_advance: 0.0,
-            time_max: 0.90,
+            time_max: 0.95,
             rate_shift_bps: 0.0,
             grid_steps: 100,
         }
@@ -84,10 +133,12 @@ pub struct RiskVizApp {
     base_market: MarketData,
     portfolio_manager: PortfolioManager,
     show_portfolio_manager: bool,
-    portfolio: PortfolioSoA,
+    portfolio: Portfolio,
     start_greeks: Greeks,
     compute: ComputeParams,
     display: DisplayOptions,
+    playing_time: bool,
+    time_play_speed: f64,
     camera: OrbitCamera,
     surface: RiskSurface,
     mesh: Arc<SurfaceMesh>,
@@ -117,14 +168,16 @@ impl RiskVizApp {
     /// Returns an error string if the initial reference market/portfolio fails validation.
     pub fn try_new() -> Result<Self, String> {
         let base_market = reference_market().map_err(|e| e.to_string())?;
-        let mut portfolio_manager =
-            PortfolioManager::from_reference(&base_market).map_err(|e| e.to_string())?;
-        let portfolio = portfolio_manager
-            .build_portfolio(&base_market)
-            .map_err(|e| e.to_string())?;
-        let start_greeks = price_portfolio_at_market(&portfolio, &base_market);
         let compute = ComputeParams::default();
         let display = DisplayOptions::default();
+        let pde_cfg = compute.pde_config();
+        let mut portfolio_manager = PortfolioManager::from_exotic_reference(&base_market, pde_cfg)
+            .map_err(|e| e.to_string())?;
+        let portfolio = portfolio_manager
+            .build_portfolio(&base_market, true, pde_cfg)
+            .map_err(|e| e.to_string())?;
+        let start_greeks = price_portfolio_pde_at_market(&portfolio, &base_market, pde_cfg)
+            .map_err(|e| e.to_string())?;
 
         let (surface, compute_ms) =
             compute_surface(&portfolio, &base_market, compute).map_err(|e| e.to_string())?;
@@ -140,6 +193,8 @@ impl RiskVizApp {
             start_greeks,
             compute,
             display,
+            playing_time: false,
+            time_play_speed: 0.20,
             camera: OrbitCamera::default(),
             surface,
             mesh,
@@ -152,12 +207,36 @@ impl RiskVizApp {
         })
     }
 
+    fn effective_use_pde(&self) -> bool {
+        self.compute.engine == PricingEngine::Pde || self.portfolio_manager.has_exotics()
+    }
+
     fn rebuild_portfolio_and_surface(&mut self) {
-        match self.portfolio_manager.build_portfolio(&self.base_market) {
+        if self.portfolio_manager.has_exotics() {
+            self.compute.engine = PricingEngine::Pde;
+        }
+        let use_pde = self.effective_use_pde();
+        let pde_cfg = self.compute.pde_config();
+        match self
+            .portfolio_manager
+            .build_portfolio(&self.base_market, use_pde, pde_cfg)
+        {
             Ok(portfolio) => {
-                self.start_greeks = price_portfolio_at_market(&portfolio, &self.base_market);
-                self.portfolio = portfolio;
-                self.recompute_surface();
+                let greeks_res = if use_pde || portfolio.has_exotics() {
+                    price_portfolio_pde_at_market(&portfolio, &self.base_market, pde_cfg)
+                } else if let Some(soa) = portfolio.try_to_soa() {
+                    Ok(price_portfolio_at_market(&soa, &self.base_market))
+                } else {
+                    price_portfolio_pde_at_market(&portfolio, &self.base_market, pde_cfg)
+                };
+                match greeks_res {
+                    Ok(g) => {
+                        self.start_greeks = g;
+                        self.portfolio = portfolio;
+                        self.recompute_surface();
+                    }
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -192,11 +271,20 @@ impl RiskVizApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Risk Landscape");
+            let subtitle = if self.effective_use_pde() {
+                "1D PDE (CN + Rannacher) · M3"
+            } else {
+                "Analytic Black-Scholes · M1/M2"
+            };
             ui.label(
-                egui::RichText::new("1D Single-Underlying Analytic M1/M2")
+                egui::RichText::new(subtitle)
                     .small()
                     .color(Color32::from_gray(160)),
             );
+            ui.separator();
+
+            self.draw_engine_controls(ui);
+            ui.add_space(6.0);
             ui.separator();
 
             self.draw_metric_controls(ui);
@@ -220,9 +308,73 @@ impl RiskVizApp {
         });
 
         if self.compute != prev_compute {
+            let pde_changed = self.compute.pde_quality != prev_compute.pde_quality
+                || self.compute.dividend_tail != prev_compute.dividend_tail
+                || self.compute.engine != prev_compute.engine;
+            if pde_changed {
+                let pde_cfg = self.compute.pde_config();
+                let use_pde = self.effective_use_pde();
+                let greeks_res = if use_pde || self.portfolio.has_exotics() {
+                    price_portfolio_pde_at_market(&self.portfolio, &self.base_market, pde_cfg)
+                } else if let Some(soa) = self.portfolio.try_to_soa() {
+                    Ok(price_portfolio_at_market(&soa, &self.base_market))
+                } else {
+                    price_portfolio_pde_at_market(&self.portfolio, &self.base_market, pde_cfg)
+                };
+                if let Ok(g) = greeks_res {
+                    self.start_greeks = g;
+                }
+            }
             self.recompute_surface();
         } else if self.display.mesh_options != prev_mesh_options {
             self.rebuild_mesh();
+        }
+    }
+
+    fn draw_engine_controls(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Pricing Engine").strong());
+        let has_exotics = self.portfolio_manager.has_exotics();
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.compute.engine, PricingEngine::Pde, "PDE 1D");
+            ui.add_enabled_ui(!has_exotics, |ui| {
+                ui.selectable_value(
+                    &mut self.compute.engine,
+                    PricingEngine::Analytic,
+                    "Analytic BS",
+                )
+                .on_disabled_hover_text(
+                    "Current portfolio contains exotic legs (Barrier / RC / BRC) requiring PDE.",
+                );
+            });
+        });
+
+        if self.effective_use_pde() {
+            ui.horizontal(|ui| {
+                ui.label("Grid:");
+                ui.selectable_value(
+                    &mut self.compute.pde_quality,
+                    PdeQuality::Interactive,
+                    "Fast (120)",
+                );
+                ui.selectable_value(
+                    &mut self.compute.pde_quality,
+                    PdeQuality::Accurate,
+                    "High (240)",
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Div Tail:");
+                ui.selectable_value(
+                    &mut self.compute.dividend_tail,
+                    DividendTailMode::FlooredCash,
+                    "Floored",
+                );
+                ui.selectable_value(
+                    &mut self.compute.dividend_tail,
+                    DividendTailMode::ProportionalTail,
+                    "Prop (2x)",
+                );
+            });
         }
     }
 
@@ -299,24 +451,7 @@ impl RiskVizApp {
                 );
 
                 ui.add_space(4.0);
-                ui.add(
-                    egui::Slider::new(&mut self.compute.time_advance, 0.0..=0.95)
-                        .text("Time dt (yr)")
-                        .fixed_decimals(3),
-                );
-                ui.horizontal_wrapped(|ui| {
-                    for (label, dt) in [
-                        ("t=0", 0.0),
-                        ("Pre-Div", 0.24),
-                        ("Post-Div", 0.26),
-                        ("Pin-Risk", 0.49),
-                        ("Post-Exp", 0.51),
-                    ] {
-                        if ui.small_button(label).clicked() {
-                            self.compute.time_advance = dt;
-                        }
-                    }
-                });
+                self.draw_time_travel_controls(ui);
             }
             AxisMode::SpotVsTime => {
                 ui.add(
@@ -343,6 +478,43 @@ impl RiskVizApp {
             ui.label("Grid:");
             for &steps in &[50_usize, 80, 100, 150] {
                 ui.selectable_value(&mut self.compute.grid_steps, steps, format!("{steps}"));
+            }
+        });
+    }
+
+    fn draw_time_travel_controls(&mut self, ui: &mut egui::Ui) {
+        ui.add(
+            egui::Slider::new(&mut self.compute.time_advance, 0.0..=0.99)
+                .text("Time dt (yr)")
+                .fixed_decimals(3),
+        );
+        ui.horizontal(|ui| {
+            let play_label = if self.playing_time { "Pause" } else { "Play" };
+            if ui.button(play_label).clicked() {
+                self.playing_time = !self.playing_time;
+                if self.playing_time && self.compute.time_advance >= 0.985 {
+                    self.compute.time_advance = 0.0;
+                }
+            }
+            for &spd in &[0.10_f64, 0.20, 0.40] {
+                ui.selectable_value(&mut self.time_play_speed, spd, format!("{spd:.2}x"));
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, dt) in [
+                ("t=0", 0.0),
+                ("Pre-D1", 0.24),
+                ("Post-D1", 0.26),
+                ("Pin-6M", 0.49),
+                ("Post-6M", 0.51),
+                ("Pre-D2", 0.74),
+                ("Post-D2", 0.76),
+                ("Near-1Y", 0.98),
+            ] {
+                if ui.small_button(label).clicked() {
+                    self.playing_time = false;
+                    self.compute.time_advance = dt;
+                }
             }
         });
     }
@@ -508,6 +680,22 @@ impl eframe::App for RiskVizApp {
             self.smoothed_frame_ms = 0.90 * self.smoothed_frame_ms + 0.10 * dt_ms;
         }
 
+        // Animated time-travel scrubbing in SpotVsVol mode
+        if self.playing_time && self.compute.axis_mode == AxisMode::SpotVsVol {
+            let dt_yr = (dt_ms.clamp(0.0, 100.0) * 1e-3) * self.time_play_speed;
+            if dt_yr > 0.0 {
+                let next_t = self.compute.time_advance + dt_yr;
+                if next_t >= 0.99 {
+                    self.compute.time_advance = 0.99;
+                    self.playing_time = false;
+                } else {
+                    self.compute.time_advance = next_t;
+                }
+                self.recompute_surface();
+            }
+            ui.ctx().request_repaint();
+        }
+
         egui::Panel::left("controls_panel")
             .resizable(true)
             .default_size(275.0)
@@ -528,11 +716,15 @@ impl eframe::App for RiskVizApp {
                 self.draw_viewport(ui);
             });
 
+        let use_pde = self.effective_use_pde();
+        let pde_cfg = self.compute.pde_config();
         if self.portfolio_manager.show_window(
             ui.ctx(),
             &mut self.show_portfolio_manager,
             &self.base_market,
             self.start_greeks,
+            use_pde,
+            pde_cfg,
         ) {
             self.rebuild_portfolio_and_surface();
         }
@@ -540,7 +732,7 @@ impl eframe::App for RiskVizApp {
 }
 
 fn compute_surface(
-    portfolio: &PortfolioSoA,
+    portfolio: &Portfolio,
     base_market: &MarketData,
     params: ComputeParams,
 ) -> Result<(RiskSurface, f64), risk_core::DomainError> {
@@ -569,7 +761,25 @@ fn compute_surface(
     };
 
     let t0 = Instant::now();
-    let surface = evaluate_analytic_surface(portfolio, &market, &axes, params.metric);
+    let surface = if params.engine == PricingEngine::Pde || portfolio.has_exotics() {
+        evaluate_pde_surface(
+            portfolio,
+            &market,
+            &axes,
+            params.metric,
+            params.pde_config(),
+        )?
+    } else if let Some(soa) = portfolio.try_to_soa() {
+        evaluate_analytic_surface(&soa, &market, &axes, params.metric)
+    } else {
+        evaluate_pde_surface(
+            portfolio,
+            &market,
+            &axes,
+            params.metric,
+            params.pde_config(),
+        )?
+    };
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok((surface, elapsed_ms))
 }
@@ -860,10 +1070,10 @@ fn sample_surface(surface: &RiskSurface, fx: f32, fz: f32) -> f32 {
 
 impl RiskVizApp {
     fn draw_portfolio_panel_summary(&mut self, ui: &mut egui::Ui) {
-        let title = if self.portfolio_manager.is_reference() {
-            "Portfolio (Reference)"
-        } else {
-            "Portfolio (Custom)"
+        let title = match self.portfolio_manager.preset() {
+            PortfolioPreset::ExoticIssuer => "Portfolio (Exotic M3)",
+            PortfolioPreset::AnalyticRef => "Portfolio (Analytic M1)",
+            PortfolioPreset::Custom => "Portfolio (Custom)",
         };
         ui.label(egui::RichText::new(title).strong());
 
@@ -899,8 +1109,14 @@ impl RiskVizApp {
             if ui.button(label).clicked() {
                 self.show_portfolio_manager = !self.show_portfolio_manager;
             }
-            if !self.portfolio_manager.is_reference() && ui.button("Reset Ref").clicked() {
-                match self.portfolio_manager.reset_to_reference(&self.base_market) {
+            if self.portfolio_manager.preset() != PortfolioPreset::ExoticIssuer
+                && ui.button("Exotic M3").clicked()
+            {
+                let pde_cfg = self.compute.pde_config();
+                match self
+                    .portfolio_manager
+                    .reset_to_exotic_reference(&self.base_market, pde_cfg)
+                {
                     Ok(()) => self.rebuild_portfolio_and_surface(),
                     Err(err) => self.last_error = Some(err.to_string()),
                 }

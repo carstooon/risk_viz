@@ -5,8 +5,10 @@
 pub mod analytic;
 pub mod error;
 pub mod hedge;
+pub mod instrument;
 pub mod market;
 pub mod math;
+pub mod pde;
 pub mod portfolio;
 pub mod surface;
 pub mod types;
@@ -17,15 +19,25 @@ pub use analytic::{
 };
 pub use error::DomainError;
 pub use hedge::{
-    HedgeSolution, VegaHedgeInstrument, apply_hedge, solve_delta_hedge, solve_delta_vega_hedge,
-    zero_pv_cash_offset,
+    HedgeSolution, VegaHedgeInstrument, apply_hedge, apply_hedge_portfolio, solve_delta_hedge,
+    solve_delta_hedge_pde, solve_delta_vega_hedge, solve_delta_vega_hedge_pde, zero_pv_cash_offset,
+    zero_pv_cash_offset_pde,
+};
+pub use instrument::{
+    BarrierKind, BarrierMonitoring, BarrierOption, CouponPayment, CouponSchedule, Instrument,
+    ObservationSchedule, OptionType, Portfolio, Position, RebateTiming, ReverseConvertible,
 };
 pub use market::{CashDividend, DividendSchedule, MarketData, YieldCurve};
+pub use pde::{
+    DividendPolicy, PdeConfig, PdeWorkspace, evaluate_pde_surface, price_instrument_pde,
+    price_portfolio_pde, price_portfolio_pde_at_market, reference_exotic_issuer_portfolio,
+    reference_exotic_issuer_spec,
+};
 pub use portfolio::{AnalyticKind, Greeks, OptionLeg, PortfolioSoA, RiskMetric};
 pub use surface::{
     NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, evaluate_analytic_surface,
 };
 pub use types::{
-    DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeAdvance, TimeToMaturity,
-    Volatility,
+    BarrierLevel, DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeAdvance,
+    TimeToMaturity, Volatility,
 };

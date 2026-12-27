@@ -97,6 +97,25 @@ impl From<Spot> for Strike {
     }
 }
 
+/// Barrier level for barrier and barrier-reverse-convertible instruments (`> 0.0`).
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct BarrierLevel(f64);
+
+impl BarrierLevel {
+    /// Creates a validated strictly positive barrier level.
+    ///
+    /// # Errors
+    /// Returns an error if `value` is non-finite or `<= 0.0`.
+    pub fn new(value: f64) -> Result<Self, DomainError> {
+        PositiveF64::new(value, "barrier").map(|v| Self(v.value()))
+    }
+
+    #[inline]
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+}
+
 /// Annualized volatility (`> 0.0`, e.g., `0.20` for 20%).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Volatility(f64);

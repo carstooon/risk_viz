@@ -27,4 +27,10 @@ pub enum DomainError {
 
     #[error("hedge calculation failed: {reason}")]
     HedgeFailure { reason: &'static str },
+
+    #[error("invalid instrument specification: {reason}")]
+    InvalidInstrument { reason: &'static str },
+
+    #[error("PDE solver failed: {reason}")]
+    PdeFailure { reason: &'static str },
 }
