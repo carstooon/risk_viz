@@ -23,12 +23,17 @@ use crate::{
     types::{BarrierLevel, NonNegativeF64, PositiveF64, Strike, TimeAdvance, TimeToMaturity},
 };
 
+use crate::{
+    types::Spot,
+    vol::local_vol::{LocalVolSurface, VolStickyRule},
+};
 pub use config::{DividendPolicy, PdeConfig, PdeWorkspace};
-use config::{PdeMarket, PdeSnapshotSet};
+use config::{PdeMarket, PdeSnapshotSet, PdeVol};
 use solver::{
     VolSweepSpec, VolSweepTarget, accumulate_instrument_vol_sweep_frozen, effective_vol_bump,
     solve_instrument_into, solve_instrument_snapshots, solve_instrument_vol_bumps,
 };
+use tridiag::{ThomasWorkspace, natural_cubic_spline_coeffs, natural_cubic_spline_eval_jet};
 
 const TIME_TOL: f64 = 1e-12;
 
@@ -42,14 +47,137 @@ pub fn price_instrument_pde(
     config: PdeConfig,
 ) -> Result<Greeks, DomainError> {
     let mut ws = PdeWorkspace::new();
-    let pde_mkt = PdeMarket {
-        vol: market.flat_vol.value(),
+    let lv = build_local_vol(market, config)?;
+    let spot = market.spot.value();
+    price_instrument_with_local_vol(instrument, market, lv.as_ref(), spot, config, &mut ws)
+}
+
+fn build_local_vol(
+    market: &MarketData,
+    config: PdeConfig,
+) -> Result<Option<LocalVolSurface>, DomainError> {
+    match market.vol_surface.as_ref() {
+        None => Ok(None),
+        Some(iv) => Ok(Some(LocalVolSurface::from_market(
+            iv.clone(),
+            market,
+            config.sticky_rule(),
+            config.local_vol_config(),
+        )?)),
+    }
+}
+
+#[inline]
+fn needs_sticky_anchor_chain_rule(lv: Option<&LocalVolSurface>) -> bool {
+    lv.is_some_and(|s| {
+        s.sticky_rule() != VolStickyRule::StickyLocalVol && s.iv_surface().params().eta() != 0.0
+    })
+}
+
+#[inline]
+fn make_pde_mkt<'a>(market: &'a MarketData, config: PdeConfig, vol: PdeVol<'a>) -> PdeMarket<'a> {
+    PdeMarket {
+        vol,
         discount_curve: &market.discount_curve,
         borrow_curve: &market.borrow_curve,
         dividends: market.dividends.as_slice(),
         dividend_policy: config.dividend_policy(),
+    }
+}
+
+fn price_instrument_with_local_vol(
+    instrument: &Instrument,
+    market: &MarketData,
+    lv: Option<&LocalVolSurface>,
+    spot: f64,
+    config: PdeConfig,
+    ws: &mut PdeWorkspace,
+) -> Result<Greeks, DomainError> {
+    let mat = instrument.maturity().years();
+    if mat <= TIME_TOL {
+        return Ok(Greeks {
+            pv: instrument.expiry_payoff(spot),
+            ..Greeks::ZERO
+        });
+    }
+
+    let Some(lv_surf) = lv else {
+        let pde_mkt = make_pde_mkt(market, config, PdeVol::Flat(market.flat_vol.value()));
+        return price_instrument_with_ws(instrument, pde_mkt, spot, config, ws);
     };
-    price_instrument_with_ws(instrument, pde_mkt, market.spot.value(), config, &mut ws)
+
+    let ref_vol = lv_surf.representative_vol();
+    let mid = price_instrument_with_ws(
+        instrument,
+        make_pde_mkt(
+            market,
+            config,
+            PdeVol::Local {
+                surface: lv_surf,
+                ref_vol,
+            },
+        ),
+        spot,
+        config,
+        ws,
+    )?;
+
+    if !needs_sticky_anchor_chain_rule(Some(lv_surf)) {
+        return Ok(mid);
+    }
+
+    let pure_headroom = spot - lv_surf.d_pv_0();
+    if pure_headroom <= 1e-2 {
+        return Ok(mid);
+    }
+    let ds = (0.005 * spot).max(1e-3).min(0.25 * pure_headroom);
+    let lv_dn = lv_surf.reanchor(Spot::new(spot - ds)?)?;
+    let lv_up = lv_surf.reanchor(Spot::new(spot + ds)?)?;
+
+    // Exact chain-rule anchor bumps at fixed spot `spot` (zero barrier/digital smearing).
+    let anc_dn = price_instrument_with_ws(
+        instrument,
+        make_pde_mkt(
+            market,
+            config,
+            PdeVol::Local {
+                surface: &lv_dn,
+                ref_vol,
+            },
+        ),
+        spot,
+        config,
+        ws,
+    )?;
+    let anc_up = price_instrument_with_ws(
+        instrument,
+        make_pde_mkt(
+            market,
+            config,
+            PdeVol::Local {
+                surface: &lv_up,
+                ref_vol,
+            },
+        ),
+        spot,
+        config,
+        ws,
+    )?;
+
+    let inv_2ds = 1.0 / (2.0 * ds);
+    let inv_ds2 = 1.0 / (ds * ds);
+    Ok(Greeks {
+        pv: mid.pv,
+        delta: mid.delta + (anc_up.pv - anc_dn.pv) * inv_2ds,
+        gamma: mid.gamma
+            + 2.0 * (anc_up.delta - anc_dn.delta) * inv_2ds
+            + (anc_up.pv - 2.0 * mid.pv + anc_dn.pv) * inv_ds2,
+        vega: mid.vega,
+        vanna: mid.vanna + (anc_up.vega - anc_dn.vega) * inv_2ds,
+        volga: mid.volga,
+        charm: mid.charm + (anc_up.theta - anc_dn.theta) * inv_2ds,
+        theta: mid.theta,
+    })
 }
 
 fn price_instrument_with_ws(
@@ -70,7 +198,7 @@ fn price_instrument_with_ws(
 
     let spots = [spot];
     let snaps = [0.0];
-    let dvol = effective_vol_bump(market.vol);
+    let dvol = effective_vol_bump(market.vol.base_atm_vol());
     let (dn, up, mid) =
         solve_instrument_vol_bumps(instrument, market, &spots, &snaps, config, true, ws)?;
     let base = mid.as_ref().ok_or(DomainError::PdeFailure {
@@ -110,13 +238,7 @@ pub fn price_portfolio_pde(
         return price_portfolio_pde_at_market(portfolio, market, config);
     }
     let shifted_market = market.advance_time(time_advance);
-    let pde_mkt = PdeMarket {
-        vol: shifted_market.flat_vol.value(),
-        discount_curve: &shifted_market.discount_curve,
-        borrow_curve: &shifted_market.borrow_curve,
-        dividends: shifted_market.dividends.as_slice(),
-        dividend_policy: config.dividend_policy(),
-    };
+    let lv = build_local_vol(&shifted_market, config)?;
 
     let spot = shifted_market.spot.value();
     let mut total = Greeks {
@@ -128,9 +250,14 @@ pub fn price_portfolio_pde(
 
     for pos in portfolio.positions() {
         let g = match pos.instrument().advance_time(time_advance) {
-            AdvancedInstrument::Live(inst) => {
-                price_instrument_with_ws(&inst, pde_mkt, spot, config, &mut ws)?
-            }
+            AdvancedInstrument::Live(inst) => price_instrument_with_local_vol(
+                &inst,
+                &shifted_market,
+                lv.as_ref(),
+                spot,
+                config,
+                &mut ws,
+            )?,
             AdvancedInstrument::Expired => Greeks {
                 pv: pos.instrument().expiry_payoff(spot),
                 ..Greeks::ZERO
@@ -167,13 +294,7 @@ pub fn price_portfolio_pde_at_market(
     market: &MarketData,
     config: PdeConfig,
 ) -> Result<Greeks, DomainError> {
-    let pde_mkt = PdeMarket {
-        vol: market.flat_vol.value(),
-        discount_curve: &market.discount_curve,
-        borrow_curve: &market.borrow_curve,
-        dividends: market.dividends.as_slice(),
-        dividend_policy: config.dividend_policy(),
-    };
+    let lv = build_local_vol(market, config)?;
     let spot = market.spot.value();
     let mut total = Greeks {
         pv: portfolio.cash() + portfolio.underlying_shares() * spot,
@@ -183,7 +304,14 @@ pub fn price_portfolio_pde_at_market(
     let mut ws = PdeWorkspace::new();
 
     for pos in portfolio.positions() {
-        let g = price_instrument_with_ws(pos.instrument(), pde_mkt, spot, config, &mut ws)?;
+        let g = price_instrument_with_local_vol(
+            pos.instrument(),
+            market,
+            lv.as_ref(),
+            spot,
+            config,
+            &mut ws,
+        )?;
         total += g.scale(pos.quantity());
     }
     Ok(total)
@@ -221,6 +349,7 @@ pub fn evaluate_pde_surface(
 
 struct SpotVsVolContext<'a> {
     shifted_market: &'a MarketData,
+    local_vol: Option<&'a LocalVolSurface>,
     advanced: &'a [(AdvancedInstrument, f64, &'a Instrument)],
     spots: &'a [f64],
     vols: &'a [f64],
@@ -244,6 +373,7 @@ fn eval_pde_spot_vs_vol(
     let ny = vols.len();
 
     let shifted_market = market.advance_time(time_advance);
+    let lv = build_local_vol(&shifted_market, config)?;
     let advanced: Vec<(AdvancedInstrument, f64, &Instrument)> = portfolio
         .positions()
         .iter()
@@ -256,8 +386,34 @@ fn eval_pde_spot_vs_vol(
         })
         .collect();
 
+    if let Some(ref lv_surf) = lv
+        && needs_sticky_anchor_chain_rule(Some(lv_surf))
+    {
+        let values = eval_spot_vs_vol_sticky_anchors(
+            &shifted_market,
+            lv_surf,
+            &advanced,
+            &spots,
+            &vols,
+            vol_axis,
+            portfolio.cash(),
+            portfolio.underlying_shares(),
+            metric,
+            config,
+        )?;
+        return Ok(build_surface(
+            metric,
+            "Spot",
+            "Volatility",
+            &spots,
+            &vols,
+            values,
+        ));
+    }
+
     let ctx = SpotVsVolContext {
         shifted_market: &shifted_market,
+        local_vol: lv.as_ref(),
         advanced: &advanced,
         spots: &spots,
         vols: &vols,
@@ -267,22 +423,7 @@ fn eval_pde_spot_vs_vol(
         config,
     };
 
-    let need_vol_fd = matches!(
-        metric,
-        RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga
-    );
-    let dv_axis = if ny >= 2 {
-        (vol_axis.max() - vol_axis.min()) / ((ny - 1) as f64)
-    } else {
-        1.0
-    };
-    let values = if !need_vol_fd {
-        eval_spot_vs_vol_base_frozen(&ctx)?
-    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
-        eval_spot_vs_vol_padded(&ctx, vol_axis, dv_axis)?
-    } else {
-        eval_spot_vs_vol_direct(&ctx, true)?
-    };
+    let values = eval_spot_vs_vol_single_anchor(&ctx, vol_axis, ny)?;
     Ok(build_surface(
         metric,
         "Spot",
@@ -291,6 +432,147 @@ fn eval_pde_spot_vs_vol(
         &vols,
         values,
     ))
+}
+
+fn eval_spot_vs_vol_single_anchor(
+    ctx: &SpotVsVolContext<'_>,
+    vol_axis: PositiveAxis,
+    ny: usize,
+) -> Result<Vec<f32>, DomainError> {
+    let need_vol_fd = matches!(
+        ctx.metric,
+        RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga
+    );
+    let dv_axis = if ny >= 2 {
+        (vol_axis.max() - vol_axis.min()) / ((ny - 1) as f64)
+    } else {
+        1.0
+    };
+    if !need_vol_fd {
+        eval_spot_vs_vol_base_frozen(ctx)
+    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
+        eval_spot_vs_vol_padded(ctx, vol_axis, dv_axis)
+    } else {
+        eval_spot_vs_vol_direct(ctx, true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_spot_vs_vol_sticky_anchors(
+    shifted_market: &MarketData,
+    base_lv: &LocalVolSurface,
+    advanced: &[(AdvancedInstrument, f64, &Instrument)],
+    spots: &[f64],
+    vols: &[f64],
+    vol_axis: PositiveAxis,
+    cash: f64,
+    shares: f64,
+    metric: RiskMetric,
+    config: PdeConfig,
+) -> Result<Vec<f32>, DomainError> {
+    let nx = spots.len();
+    let ny = vols.len();
+    let min_a = spots[0].max(base_lv.d_pv_0() + 0.5);
+    let max_a = spots[nx - 1].max(min_a + 1.0);
+    let m_count = config.local_vol_config().sticky_anchor_count().max(3);
+    let anchors: Vec<f64> = (0..m_count)
+        .map(|k| min_a + (max_a - min_a) * (k as f64) / ((m_count - 1) as f64))
+        .collect();
+
+    let needed = required_anchor_metrics(metric);
+    let anchor_lvs: Vec<LocalVolSurface> = anchors
+        .iter()
+        .map(|&a| base_lv.reanchor(Spot::new(a)?))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let per_anchor: Vec<Vec<Vec<f32>>> = anchor_lvs
+        .par_iter()
+        .map(|lv_a| {
+            let mut grids = Vec::with_capacity(needed.len());
+            for &comp in needed {
+                let ctx = SpotVsVolContext {
+                    shifted_market,
+                    local_vol: Some(lv_a),
+                    advanced,
+                    spots,
+                    vols,
+                    cash: 0.0,
+                    shares: 0.0,
+                    metric: comp,
+                    config,
+                };
+                grids.push(eval_spot_vs_vol_single_anchor(&ctx, vol_axis, ny)?);
+            }
+            Ok(grids)
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    let total_cells = nx * ny;
+    let mut values = vec![0.0_f32; total_cells];
+    let mut spline_ws = ThomasWorkspace::new();
+    let mut ys = vec![0.0; m_count];
+    let mut m_coeffs = vec![0.0; m_count];
+
+    for iy in 0..ny {
+        let row = iy * nx;
+        for (ix, &s) in spots.iter().enumerate() {
+            let cell = row + ix;
+            let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
+                for k in 0..m_count {
+                    ys[k] = f64::from(per_anchor[k][slot][cell]);
+                }
+                natural_cubic_spline_coeffs(&anchors, &ys, &mut m_coeffs, &mut spline_ws)?;
+                Ok(natural_cubic_spline_eval_jet(&anchors, &ys, &m_coeffs, s))
+            };
+            let v = combine_sticky_anchor_metric(metric, cash, shares, s, 1.0, &mut eval_jet)?;
+            values[cell] = v as f32;
+        }
+    }
+    Ok(values)
+}
+
+fn combine_sticky_anchor_metric<F>(
+    metric: RiskMetric,
+    cash: f64,
+    shares: f64,
+    spot: f64,
+    inv_g: f64,
+    eval_jet: &mut F,
+) -> Result<f64, DomainError>
+where
+    F: FnMut(usize) -> Result<(f64, f64, f64), DomainError>,
+{
+    match metric {
+        RiskMetric::Pv => Ok(cash + shares * spot + eval_jet(0)?.0),
+        RiskMetric::Delta => {
+            let (_, dv_da, _) = eval_jet(0)?;
+            Ok(shares + eval_jet(1)?.0 + dv_da * inv_g)
+        }
+        RiskMetric::Gamma => {
+            let (_, _, d2pv_da2) = eval_jet(0)?;
+            let (_, ddelta_da, _) = eval_jet(1)?;
+            Ok(eval_jet(2)?.0 + 2.0 * ddelta_da * inv_g + d2pv_da2 * (inv_g * inv_g))
+        }
+        RiskMetric::Vega | RiskMetric::Volga | RiskMetric::Theta => Ok(eval_jet(0)?.0),
+        RiskMetric::Vanna | RiskMetric::Charm => {
+            let (_, dbase_da, _) = eval_jet(0)?;
+            Ok(eval_jet(1)?.0 + dbase_da * inv_g)
+        }
+    }
+}
+
+#[inline]
+const fn required_anchor_metrics(metric: RiskMetric) -> &'static [RiskMetric] {
+    match metric {
+        RiskMetric::Pv => &[RiskMetric::Pv],
+        RiskMetric::Delta => &[RiskMetric::Pv, RiskMetric::Delta],
+        RiskMetric::Gamma => &[RiskMetric::Pv, RiskMetric::Delta, RiskMetric::Gamma],
+        RiskMetric::Vega => &[RiskMetric::Vega],
+        RiskMetric::Vanna => &[RiskMetric::Vega, RiskMetric::Vanna],
+        RiskMetric::Volga => &[RiskMetric::Volga],
+        RiskMetric::Theta => &[RiskMetric::Theta],
+        RiskMetric::Charm => &[RiskMetric::Theta, RiskMetric::Charm],
+    }
 }
 
 fn eval_spot_vs_vol_padded(
@@ -306,8 +588,15 @@ fn eval_spot_vs_vol_padded(
     ext_vols.push(vol_axis.max() + dv_axis);
     let n_ext = ext_vols.len();
 
+    let base_vol = match ctx.local_vol {
+        None => PdeVol::Flat(vol_axis.max() + dv_axis),
+        Some(lv) => PdeVol::Local {
+            surface: lv,
+            ref_vol: lv.representative_vol() + dv_axis,
+        },
+    };
     let base_mkt = PdeMarket {
-        vol: vol_axis.max() + dv_axis,
+        vol: base_vol,
         discount_curve: &ctx.shifted_market.discount_curve,
         borrow_curve: &ctx.shifted_market.borrow_curve,
         dividends: ctx.shifted_market.dividends.as_slice(),
@@ -387,8 +676,15 @@ fn eval_spot_vs_vol_base_frozen(ctx: &SpotVsVolContext<'_>) -> Result<Vec<f32>, 
     let ny = ctx.vols.len();
     let total_cells = nx * ny;
     let max_vol = ctx.vols.iter().copied().fold(0.0_f64, f64::max);
+    let base_vol = match ctx.local_vol {
+        None => PdeVol::Flat(max_vol),
+        Some(lv) => PdeVol::Local {
+            surface: lv,
+            ref_vol: lv.representative_vol(),
+        },
+    };
     let base_mkt = PdeMarket {
-        vol: max_vol,
+        vol: base_vol,
         discount_curve: &ctx.shifted_market.discount_curve,
         borrow_curve: &ctx.shifted_market.borrow_curve,
         dividends: ctx.shifted_market.dividends.as_slice(),
@@ -502,8 +798,20 @@ fn eval_single_vol_row(
     ws: &mut PdeWorkspace,
 ) -> Result<Vec<f64>, DomainError> {
     let nx = ctx.spots.len();
+    let shifted_lv = ctx.local_vol.map(|lv| {
+        let delta = sigma - lv.iv_surface().base_atm_vol();
+        let iv_shifted = lv.iv_surface().with_parallel_vol_shift_floored(delta, 1e-3);
+        lv.with_iv_surface(iv_shifted)
+    });
+    let pde_vol = match shifted_lv.as_ref() {
+        None => PdeVol::Flat(sigma),
+        Some(lv) => PdeVol::Local {
+            surface: lv,
+            ref_vol: lv.representative_vol(),
+        },
+    };
     let pde_mkt = PdeMarket {
-        vol: sigma,
+        vol: pde_vol,
         discount_curve: &ctx.shifted_market.discount_curve,
         borrow_curve: &ctx.shifted_market.borrow_curve,
         dividends: ctx.shifted_market.dividends.as_slice(),
@@ -674,9 +982,50 @@ fn eval_pde_spot_vs_time(
     let nx = spots.len();
     let ny = times.len();
     let sigma = vol.value();
+    let shifted_lv = market
+        .vol_surface
+        .as_ref()
+        .map(|iv| {
+            let base_atm = iv.base_atm_vol();
+            let eff_iv = if (sigma - base_atm).abs() > 1e-12 {
+                iv.with_parallel_vol_shift_floored(sigma - base_atm, 1e-3)
+            } else {
+                iv.clone()
+            };
+            LocalVolSurface::from_market(
+                eff_iv,
+                market,
+                config.sticky_rule(),
+                config.local_vol_config(),
+            )
+        })
+        .transpose()?;
 
+    if let Some(ref lv_surf) = shifted_lv
+        && needs_sticky_anchor_chain_rule(Some(lv_surf))
+    {
+        let values = eval_spot_vs_time_sticky_anchors(
+            portfolio, market, lv_surf, &spots, &times, metric, config,
+        )?;
+        return Ok(build_surface(
+            metric,
+            "Spot",
+            "Time Advance (yr)",
+            &spots,
+            &times,
+            values,
+        ));
+    }
+
+    let pde_vol = match shifted_lv.as_ref() {
+        None => PdeVol::Flat(sigma),
+        Some(lv_surf) => PdeVol::Local {
+            surface: lv_surf,
+            ref_vol: lv_surf.representative_vol(),
+        },
+    };
     let pde_mkt = PdeMarket {
-        vol: sigma,
+        vol: pde_vol,
         discount_curve: &market.discount_curve,
         borrow_curve: &market.borrow_curve,
         dividends: market.dividends.as_slice(),
@@ -765,7 +1114,7 @@ fn eval_position_time_surface(
         RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga
     );
     if need_vol_fd {
-        let dvol = effective_vol_bump(pde_mkt.vol);
+        let dvol = effective_vol_bump(pde_mkt.vol.base_atm_vol());
         let (dn, up, mid) = solve_instrument_vol_bumps(
             pos.instrument(),
             pde_mkt,
@@ -805,6 +1154,114 @@ fn eval_position_time_surface(
         }
     }
     Ok(local)
+}
+
+fn sticky_anchor_grid_for_time(
+    base_lv: &LocalVolSurface,
+    spots: &[f64],
+    times: &[f64],
+    config: PdeConfig,
+) -> Result<(Vec<f64>, Vec<LocalVolSurface>), DomainError> {
+    let d_pv_0 = base_lv.d_pv_0();
+    let mut min_a = f64::INFINITY;
+    let mut max_a = f64::NEG_INFINITY;
+    for &t in &[times[0], times[times.len() - 1]] {
+        let g_t = base_lv.pure_growth(t).max(1e-6);
+        let d_pv_t = base_lv.pure_div_pv(t);
+        for &s in &[spots[0], spots[spots.len() - 1]] {
+            let a_star = (s - d_pv_t) / g_t + d_pv_0;
+            min_a = min_a.min(a_star);
+            max_a = max_a.max(a_star);
+        }
+    }
+    min_a = min_a.max(d_pv_0 + 0.5);
+    max_a = max_a.max(min_a + 1.0);
+    let m_count = config.local_vol_config().sticky_anchor_count().max(3);
+    let anchors: Vec<f64> = (0..m_count)
+        .map(|k| min_a + (max_a - min_a) * (k as f64) / ((m_count - 1) as f64))
+        .collect();
+    let anchor_lvs: Vec<LocalVolSurface> = anchors
+        .iter()
+        .map(|&a| base_lv.reanchor(Spot::new(a)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((anchors, anchor_lvs))
+}
+
+fn eval_spot_vs_time_sticky_anchors(
+    portfolio: &Portfolio,
+    market: &MarketData,
+    base_lv: &LocalVolSurface,
+    spots: &[f64],
+    times: &[f64],
+    metric: RiskMetric,
+    config: PdeConfig,
+) -> Result<Vec<f32>, DomainError> {
+    let nx = spots.len();
+    let ny = times.len();
+    let total_cells = nx * ny;
+    let d_pv_0 = base_lv.d_pv_0();
+    let (anchors, anchor_lvs) = sticky_anchor_grid_for_time(base_lv, spots, times, config)?;
+    let m_count = anchors.len();
+    let needed = required_anchor_metrics(metric);
+
+    let per_anchor: Vec<Vec<Vec<f64>>> = anchor_lvs
+        .par_iter()
+        .map(|lv_a| {
+            let pde_mkt = make_pde_mkt(
+                market,
+                config,
+                PdeVol::Local {
+                    surface: lv_a,
+                    ref_vol: lv_a.representative_vol(),
+                },
+            );
+            let mut grids = Vec::with_capacity(needed.len());
+            for &comp in needed {
+                let mut total = vec![0.0; total_cells];
+                let mut ws = PdeWorkspace::new();
+                for pos in portfolio.positions() {
+                    let local = eval_position_time_surface(
+                        pos, pde_mkt, spots, times, comp, config, &mut ws,
+                    )?;
+                    for i in 0..total_cells {
+                        total[i] += local[i];
+                    }
+                }
+                grids.push(total);
+            }
+            Ok(grids)
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    let cash = portfolio.cash();
+    let shares = portfolio.underlying_shares();
+    let mut values = vec![0.0_f32; total_cells];
+    let mut spline_ws = ThomasWorkspace::new();
+    let mut ys = vec![0.0; m_count];
+    let mut m_coeffs = vec![0.0; m_count];
+
+    for (iy, &t) in times.iter().enumerate() {
+        let g_t = base_lv.pure_growth(t).max(1e-6);
+        let d_pv_t = base_lv.pure_div_pv(t);
+        let inv_g = 1.0 / g_t;
+        let row = iy * nx;
+        for (ix, &s) in spots.iter().enumerate() {
+            let cell = row + ix;
+            let a_query = (s - d_pv_t) * inv_g + d_pv_0;
+            let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
+                for k in 0..m_count {
+                    ys[k] = per_anchor[k][slot][cell];
+                }
+                natural_cubic_spline_coeffs(&anchors, &ys, &mut m_coeffs, &mut spline_ws)?;
+                Ok(natural_cubic_spline_eval_jet(
+                    &anchors, &ys, &m_coeffs, a_query,
+                ))
+            };
+            let v = combine_sticky_anchor_metric(metric, cash, shares, s, inv_g, &mut eval_jet)?;
+            values[cell] = v as f32;
+        }
+    }
+    Ok(values)
 }
 
 /// Canonical unhedged positions and Vega hedge instrument for the M3 stylized exotic issuer book:

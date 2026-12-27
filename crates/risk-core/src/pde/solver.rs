@@ -14,7 +14,7 @@ use crate::{
     },
     market::YieldCurve,
     pde::{
-        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeWorkspace},
+        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace},
         grid::{SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
         tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
     },
@@ -290,14 +290,23 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
     if spec.vols.is_empty() {
         return Ok(());
     }
+    let max_vol = spec
+        .vols
+        .iter()
+        .copied()
+        .fold(spec.base_market.vol.ref_vol(), f64::max);
+    let max_ref_vol = match spec.base_market.vol {
+        PdeVol::Flat(_) => max_vol,
+        PdeVol::Local { surface, .. } => {
+            let base = surface.iv_surface().base_atm_vol();
+            let shift = (max_vol - base).max(0.0);
+            surface.representative_vol() + shift
+        }
+    };
     let sweep = VolSweepCtx {
         spec,
         m_max: PdeMarket {
-            vol: spec
-                .vols
-                .iter()
-                .copied()
-                .fold(spec.base_market.vol, f64::max),
+            vol: PdeVol::Flat(max_ref_vol),
             ..spec.base_market
         },
     };
@@ -312,7 +321,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Vanilla(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(&problem, strike.value(), sweep, qty, ws, target)
+            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, ws, target)
         }
         Instrument::Digital {
             option_type,
@@ -323,17 +332,17 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Digital(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(&problem, strike.value(), sweep, qty, ws, target)
+            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, ws, target)
         }
         Instrument::Barrier(bar) => {
             let k = bar.strike().value();
             match barrier_problems(bar) {
                 BarrierProblems::KnockOut(problem) => {
-                    sweep_single_problem_frozen(&problem, k, sweep, qty, ws, target)
+                    sweep_single_problem_frozen(&problem, k, &sweep, qty, ws, target)
                 }
                 BarrierProblems::KnockIn { vanilla, out_adj } => {
-                    sweep_single_problem_frozen(&vanilla, k, sweep, qty, ws, target)?;
-                    sweep_single_problem_frozen(&out_adj, k, sweep, -qty, ws, target)
+                    sweep_single_problem_frozen(&vanilla, k, &sweep, qty, ws, target)?;
+                    sweep_single_problem_frozen(&out_adj, k, &sweep, -qty, ws, target)
                 }
             }
         }
@@ -375,7 +384,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
 fn sweep_single_problem_frozen(
     problem: &PdeProblem<'_>,
     strike: f64,
-    sweep: VolSweepCtx<'_>,
+    sweep: &VolSweepCtx<'_>,
     scale: f64,
     ws: &mut PdeWorkspace,
     target: &mut VolSweepTarget<'_>,
@@ -394,8 +403,25 @@ fn sweep_single_problem_frozen(
     buf.ensure_zeroed(nx, 1);
     let res = (|| {
         for (row_idx, &sigma) in sweep.spec.vols.iter().enumerate() {
+            let shifted_lv = match sweep.spec.base_market.vol {
+                PdeVol::Flat(_) => None,
+                PdeVol::Local { surface, .. } => {
+                    let delta = sigma - surface.iv_surface().base_atm_vol();
+                    let iv_shifted = surface
+                        .iv_surface()
+                        .with_parallel_vol_shift_floored(delta, 1e-3);
+                    Some(surface.with_iv_surface(iv_shifted))
+                }
+            };
+            let pde_vol = match shifted_lv.as_ref() {
+                None => PdeVol::Flat(sigma),
+                Some(lv) => PdeVol::Local {
+                    surface: lv,
+                    ref_vol: lv.representative_vol(),
+                },
+            };
             let m = PdeMarket {
-                vol: sigma,
+                vol: pde_vol,
                 ..sweep.spec.base_market
             };
             solve_problem_with_plan(
@@ -634,15 +660,49 @@ pub(crate) fn solve_instrument_vol_bumps(
     need_volga: bool,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
-    let dvol = effective_vol_bump(market.vol);
+    let base_atm = market.vol.base_atm_vol();
+    let dvol = effective_vol_bump(base_atm);
+    let lv_pair = match market.vol {
+        PdeVol::Flat(_) => None,
+        PdeVol::Local { surface, .. } => {
+            let iv_dn = surface
+                .iv_surface()
+                .with_parallel_vol_shift_floored(-dvol, 1e-4);
+            let iv_up = surface
+                .iv_surface()
+                .with_parallel_vol_shift_floored(dvol, 1e-4);
+            Some((
+                surface.with_iv_surface(iv_dn),
+                surface.with_iv_surface(iv_up),
+            ))
+        }
+    };
+    let (vol_dn, vol_up) = match (&market.vol, lv_pair.as_ref()) {
+        (PdeVol::Flat(sigma), _) => (PdeVol::Flat(*sigma - dvol), PdeVol::Flat(*sigma + dvol)),
+        (PdeVol::Local { ref_vol, .. }, Some((lv_dn, lv_up))) => (
+            PdeVol::Local {
+                surface: lv_dn,
+                ref_vol: (*ref_vol - dvol).max(1e-4),
+            },
+            PdeVol::Local {
+                surface: lv_up,
+                ref_vol: *ref_vol + dvol,
+            },
+        ),
+        (PdeVol::Local { .. }, None) => {
+            return Err(DomainError::PdeFailure {
+                reason: "missing shifted local volatility surfaces for vol bump",
+            });
+        }
+    };
     let q = VolBumpQuery {
         market,
         m_up: PdeMarket {
-            vol: market.vol + dvol,
+            vol: vol_up,
             ..market
         },
         m_dn: PdeMarket {
-            vol: market.vol - dvol,
+            vol: vol_dn,
             ..market
         },
         query_spots,
@@ -846,7 +906,7 @@ fn build_plan(
 ) -> Result<FrozenPdePlan, DomainError> {
     let max_query = query_spots.iter().copied().fold(strike, f64::max);
     let mat = problem.maturity;
-    let vol_sqrt_t = market.vol * mat.sqrt();
+    let vol_sqrt_t = market.vol.ref_vol() * mat.sqrt();
     let tail_mult = (4.5 * vol_sqrt_t).exp().clamp(4.5, 16.0);
     let base_max = (strike * tail_mult).max(max_query * 1.5);
 
@@ -931,14 +991,13 @@ fn solve_problem_with_plan(
 
     let mut has_prev = false;
     let mut t_prev = problem.maturity;
-    let sigma_sq = market.vol * market.vol;
 
     for step in &tg.steps {
         let dt = step.t_high - step.t_low;
         if dt <= 0.0 {
             continue;
         }
-        assemble_tridiag_step(problem, grid, market, *step, sigma_sq, ws);
+        assemble_tridiag_step(problem, grid, market, *step, ws);
 
         let need_charm_prev = step
             .end_knot
@@ -1048,7 +1107,6 @@ fn assemble_tridiag_step(
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
     step: TimeStep,
-    sigma_sq: f64,
     ws: &mut PdeWorkspace,
 ) {
     let t_low = step.t_low;
@@ -1087,34 +1145,26 @@ fn assemble_tridiag_step(
     // Interior nodes (i = 1..n-1)
     let t_dt = theta * dt;
     let omt_dt = one_minus_theta * dt;
-    for i in 1..n - 1 {
-        let s = grid.nodes[i];
-        let a = 0.5 * sigma_sq * s * s;
-        let b = drift_rate * s;
-
-        let mut alpha = a * grid.d2_minus[i] + b * grid.d1_minus[i];
-        let mut beta = a * grid.d2_zero[i] + b * grid.d1_zero[i] - r_bar;
-        let mut gamma = a * grid.d2_plus[i] + b * grid.d1_plus[i];
-
-        // Selective upwind fallback ONLY if central convection breaks M-matrix positivity.
-        if alpha < 0.0 {
-            let inv_hp = 1.0 / (grid.nodes[i + 1] - s);
-            alpha = a * grid.d2_minus[i];
-            beta = a * grid.d2_zero[i] - b * inv_hp - r_bar;
-            gamma = a * grid.d2_plus[i] + b * inv_hp;
-        } else if gamma < 0.0 {
-            let inv_hm = 1.0 / (s - grid.nodes[i - 1]);
-            alpha = a * grid.d2_minus[i] - b * inv_hm;
-            beta = a * grid.d2_zero[i] + b * inv_hm - r_bar;
-            gamma = a * grid.d2_plus[i];
+    match market.vol {
+        PdeVol::Flat(sigma) => {
+            let sigma_sq = sigma * sigma;
+            for i in 1..n - 1 {
+                let s = grid.nodes[i];
+                let a = 0.5 * sigma_sq * s * s;
+                let b = drift_rate * s;
+                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+            }
         }
-
-        ws.lower[i] = -t_dt * alpha;
-        ws.diag[i] = 1.0 - t_dt * beta;
-        ws.upper[i] = -t_dt * gamma;
-        ws.rhs[i] = omt_dt * alpha * ws.v_curr[i - 1]
-            + (1.0 + omt_dt * beta) * ws.v_curr[i]
-            + omt_dt * gamma * ws.v_curr[i + 1];
+        PdeVol::Local { surface, .. } => {
+            let slice = surface.time_slice(f64::midpoint(t_low, t_high));
+            for i in 1..n - 1 {
+                let s = grid.nodes[i];
+                let sig = slice.local_vol_at_spot(s);
+                let a = 0.5 * sig * sig * s * s;
+                let b = drift_rate * s;
+                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+            }
+        }
     }
 
     // Right boundary (i = n - 1)
@@ -1312,7 +1362,10 @@ fn record_snapshot(
     let r = market.discount_curve.forward_rate_raw(t_snap);
     let q = market.borrow_curve.forward_rate_raw(t_snap);
     let drift_rate = r - q;
-    let sigma_sq = market.vol * market.vol;
+    let lv_slice = match market.vol {
+        PdeVol::Flat(_) => None,
+        PdeVol::Local { surface, .. } => Some(surface.time_slice(t_snap)),
+    };
 
     for (ix, &s) in query_spots.iter().enumerate() {
         if let Some(bar) = problem.barrier
@@ -1327,6 +1380,14 @@ fn record_snapshot(
         let pv = pchip_eval(&grid.nodes[..n], &ws.v_curr[..n], &ws.slopes[..n], s);
         let delta = grid.interp_linear(&ws.delta_curr[..n], s);
         let gamma = grid.interp_linear(&ws.gamma_curr[..n], s);
+        let sigma_sq = match (market.vol, lv_slice.as_ref()) {
+            (PdeVol::Flat(sigma), _) => sigma * sigma,
+            (PdeVol::Local { .. }, Some(slice)) => {
+                let sig = slice.local_vol_at_spot(s);
+                sig * sig
+            }
+            (PdeVol::Local { ref_vol, .. }, None) => ref_vol * ref_vol,
+        };
         // PDE identity: dV/dt = r * V - (r - q) * S * Delta - 0.5 * sigma^2 * S^2 * Gamma
         let theta = r * pv - drift_rate * s * delta - 0.5 * sigma_sq * s * s * gamma;
         let charm = prev_time.map_or(0.0, |tp| {
@@ -1340,4 +1401,42 @@ fn record_snapshot(
         out.theta[row + ix] = theta;
         out.charm[row + ix] = charm;
     }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_interior_node(
+    i: usize,
+    s: f64,
+    a: f64,
+    b: f64,
+    r_bar: f64,
+    t_dt: f64,
+    omt_dt: f64,
+    grid: &SpatialGrid,
+    ws: &mut PdeWorkspace,
+) {
+    let mut alpha = a * grid.d2_minus[i] + b * grid.d1_minus[i];
+    let mut beta = a * grid.d2_zero[i] + b * grid.d1_zero[i] - r_bar;
+    let mut gamma = a * grid.d2_plus[i] + b * grid.d1_plus[i];
+
+    // Selective upwind fallback ONLY if central convection breaks M-matrix positivity.
+    if alpha < 0.0 {
+        let inv_hp = 1.0 / (grid.nodes[i + 1] - s);
+        alpha = a * grid.d2_minus[i];
+        beta = a * grid.d2_zero[i] - b * inv_hp - r_bar;
+        gamma = a * grid.d2_plus[i] + b * inv_hp;
+    } else if gamma < 0.0 {
+        let inv_hm = 1.0 / (s - grid.nodes[i - 1]);
+        alpha = a * grid.d2_minus[i] - b * inv_hm;
+        beta = a * grid.d2_zero[i] + b * inv_hm - r_bar;
+        gamma = a * grid.d2_plus[i];
+    }
+
+    ws.lower[i] = -t_dt * alpha;
+    ws.diag[i] = 1.0 - t_dt * beta;
+    ws.upper[i] = -t_dt * gamma;
+    ws.rhs[i] = omt_dt * alpha * ws.v_curr[i - 1]
+        + (1.0 + omt_dt * beta) * ws.v_curr[i]
+        + omt_dt * gamma * ws.v_curr[i + 1];
 }

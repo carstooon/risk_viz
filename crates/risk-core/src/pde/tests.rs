@@ -15,6 +15,7 @@ fn flat_market(s: f64, r: f64, q: f64, vol: f64) -> MarketData {
         borrow_curve: YieldCurve::flat(Rate::new(q).unwrap()),
         dividends: DividendSchedule::empty(),
         flat_vol: Volatility::new(vol).unwrap(),
+        vol_surface: None,
     }
 }
 
@@ -438,6 +439,7 @@ fn discrete_cash_dividends_jump_condition_non_negativity_and_parity() {
         borrow_curve: YieldCurve::flat(Rate::new(0.005).unwrap()),
         dividends: divs,
         flat_vol: Volatility::new(0.22).unwrap(),
+        vol_surface: None,
     };
     let k = Strike::new(100.0).unwrap();
     let t = TimeToMaturity::new(1.0).unwrap();

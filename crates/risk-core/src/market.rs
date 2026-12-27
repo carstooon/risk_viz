@@ -4,6 +4,7 @@ use crate::{
         DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, TimeAdvance, TimeToMaturity,
         Volatility,
     },
+    vol::implied::ImpliedVolSurface,
 };
 
 /// Deterministic term structure of continuously compounded piecewise-constant forward rates `r(t)`.
@@ -398,6 +399,7 @@ pub struct MarketData {
     pub borrow_curve: YieldCurve,
     pub dividends: DividendSchedule,
     pub flat_vol: Volatility,
+    pub vol_surface: Option<ImpliedVolSurface>,
 }
 
 impl MarketData {
@@ -410,7 +412,15 @@ impl MarketData {
             borrow_curve: YieldCurve::flat(Rate::ZERO),
             dividends: DividendSchedule::empty(),
             flat_vol,
+            vol_surface: None,
         }
+    }
+
+    /// Attaches an arbitrage-free [`ImpliedVolSurface`] for Dupire Local Volatility pricing.
+    #[must_use]
+    pub fn with_vol_surface(mut self, vol_surface: ImpliedVolSurface) -> Self {
+        self.vol_surface = Some(vol_surface);
+        self
     }
 
     /// Exact forward price `F(0, T)` consistent with `discount_curve`, `borrow_curve`, and
@@ -437,6 +447,7 @@ impl MarketData {
             borrow_curve: self.borrow_curve.advance_time(dt),
             dividends: self.dividends.advance_time(dt),
             flat_vol: self.flat_vol,
+            vol_surface: self.vol_surface.as_ref().map(|s| s.advance_time(dt)),
         }
     }
 }
@@ -517,6 +528,7 @@ mod tests {
             borrow_curve: q_curve.clone(),
             dividends: divs,
             flat_vol: Volatility::new(0.20).unwrap(),
+            vol_surface: None,
         };
 
         let t = TimeToMaturity::new(1.0).unwrap();

@@ -135,6 +135,12 @@ impl Volatility {
         PositiveF64::new(value, "volatility").map(|v| Self(v.value()))
     }
 
+    /// Internal infallible constructor from an already-validated strictly positive finite volatility.
+    #[inline]
+    pub(crate) const fn from_validated_raw(value: f64) -> Self {
+        Self(value)
+    }
+
     #[inline]
     pub const fn value(self) -> f64 {
         self.0

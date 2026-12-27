@@ -4,9 +4,9 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use risk_core::{
-    NonNegativeAxis, PdeConfig, PositiveAxis, RiskMetric, SurfaceAxes, TimeAdvance,
+    NonNegativeAxis, PdeConfig, PositiveAxis, RiskMetric, SurfaceAxes, TimeAdvance, VolStickyRule,
     evaluate_pde_surface, price_portfolio_pde_at_market, reference_exotic_issuer_portfolio,
-    reference_market,
+    reference_local_vol_market, reference_market,
 };
 
 fn bench_pde_evaluation(c: &mut Criterion) {
@@ -96,6 +96,103 @@ fn bench_pde_evaluation(c: &mut Criterion) {
             .unwrap()
         });
     });
+
+    // M4 Dupire Local Volatility benchmarks
+    let lv_market = reference_local_vol_market().unwrap();
+    let cfg_lv = interactive.with_sticky_rule(VolStickyRule::StickyLocalVol);
+    let cfg_sd = interactive.with_sticky_rule(VolStickyRule::StickyDelta);
+    let lv_pf = reference_exotic_issuer_portfolio(&lv_market, cfg_lv).unwrap();
+
+    c.bench_function("pde_local_vol_single_point_exotic_sticky_local", |b| {
+        b.iter(|| {
+            price_portfolio_pde_at_market(
+                black_box(&lv_pf),
+                black_box(&lv_market),
+                black_box(cfg_lv),
+            )
+            .unwrap()
+        });
+    });
+
+    c.bench_function("pde_local_vol_single_point_exotic_sticky_delta", |b| {
+        b.iter(|| {
+            price_portfolio_pde_at_market(
+                black_box(&lv_pf),
+                black_box(&lv_market),
+                black_box(cfg_sd),
+            )
+            .unwrap()
+        });
+    });
+
+    c.bench_function(
+        "pde_local_vol_surface_100x100_spot_vs_time_gamma_sticky_local",
+        |b| {
+            b.iter(|| {
+                evaluate_pde_surface(
+                    black_box(&lv_pf),
+                    black_box(&lv_market),
+                    black_box(&spot_vs_time),
+                    black_box(RiskMetric::Gamma),
+                    black_box(cfg_lv),
+                )
+                .unwrap()
+            });
+        },
+    );
+
+    c.bench_function(
+        "pde_local_vol_surface_100x100_spot_vs_time_gamma_sticky_delta",
+        |b| {
+            b.iter(|| {
+                evaluate_pde_surface(
+                    black_box(&lv_pf),
+                    black_box(&lv_market),
+                    black_box(&spot_vs_time),
+                    black_box(RiskMetric::Gamma),
+                    black_box(cfg_sd),
+                )
+                .unwrap()
+            });
+        },
+    );
+
+    c.bench_function(
+        "pde_local_vol_surface_100x100_spot_vs_vol_gamma_sticky_local",
+        |b| {
+            b.iter(|| {
+                evaluate_pde_surface(
+                    black_box(&lv_pf),
+                    black_box(&lv_market),
+                    black_box(&spot_vs_vol),
+                    black_box(RiskMetric::Gamma),
+                    black_box(cfg_lv),
+                )
+                .unwrap()
+            });
+        },
+    );
+
+    let spot_vs_vol_60 = SurfaceAxes::SpotVsVol {
+        spot: PositiveAxis::new(70.0, 130.0, 60).unwrap(),
+        vol: PositiveAxis::new(0.08, 0.45, 60).unwrap(),
+        time_advance: TimeAdvance::ZERO,
+    };
+    c.bench_function(
+        "pde_local_vol_surface_60x60_spot_vs_vol_gamma_sticky_delta",
+        |b| {
+            b.iter(|| {
+                evaluate_pde_surface(
+                    black_box(&lv_pf),
+                    black_box(&lv_market),
+                    black_box(&spot_vs_vol_60),
+                    black_box(RiskMetric::Gamma),
+                    black_box(cfg_sd),
+                )
+                .unwrap()
+            });
+        },
+    );
 }
 
 criterion_group!(benches, bench_pde_evaluation);

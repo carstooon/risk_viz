@@ -13,6 +13,7 @@ pub mod pde;
 pub mod portfolio;
 pub mod surface;
 pub mod types;
+pub mod vol;
 
 pub use analytic::{
     price_option, price_portfolio, price_portfolio_at_market, reference_issuer_portfolio,
@@ -46,4 +47,10 @@ pub use surface::{
 pub use types::{
     BarrierLevel, DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TailThreshold,
     TimeAdvance, TimeToMaturity, Volatility,
+};
+pub use vol::{
+    AtmVarianceCurve, CalibrationReport, ImpliedVolSurface, LocalVolConfig, LocalVolDiagnostics,
+    LocalVolSurface, SsviParams, SurfaceArbitrageReport, TotalVarianceJet, VolQuote, VolStickyRule,
+    black76_implied_vol, black76_price, evaluate_implied_vol_surface, evaluate_local_vol_surface,
+    reference_local_vol_market,
 };

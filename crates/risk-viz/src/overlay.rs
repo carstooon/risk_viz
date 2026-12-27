@@ -12,6 +12,7 @@ use crate::colormap::{diverging_rgb, to_color32};
 pub enum AxisMode {
     SpotVsVol,
     SpotVsTime,
+    StrikeVsMaturity,
 }
 
 /// Shared projection/scaling parameters for 3D viewport overlays.
@@ -82,7 +83,7 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, rect: Rect, surface: &RiskSurface, s
     painter.text(
         egui::pos2(rect.left() + pad, rect.top() + pad + 32.0),
         egui::Align2::LEFT_TOP,
-        format!("Y: {} [±{scale_abs:.3}]", surface.metric.label()),
+        format!("Y: {} [±{scale_abs:.3}]", surface.z_label),
         font,
         Color32::from_rgb(242, 210, 96),
     );
@@ -156,17 +157,18 @@ pub fn draw_3d_axis_labels(ui: &egui::Ui, ctx: &OverlayContext<'_>) {
         .camera
         .project_to_screen(Vec3::new(1.26, 0.0, -1.0), ctx.rect)
     {
-        paint_pill_label(&painter, p, "Spot ->", title_font.clone(), x_col, bg, x_col);
+        let x_title = format!("{} ->", ctx.surface.x_label);
+        paint_pill_label(&painter, p, &x_title, title_font.clone(), x_col, bg, x_col);
     }
 
-    // Z-axis (Vol or Time) ticks along x = -1.18
+    // Z-axis (Vol or Time/Maturity) ticks along x = -1.18
     for i in 0..=4 {
         let frac = i as f32 / 4.0;
         let world = Vec3::new(-1.18, 0.0, -1.0 + 2.0 * frac);
         let val = z_min + frac * (z_max - z_min);
         let label = match ctx.axis_mode {
             AxisMode::SpotVsVol => format!("{:.0}%", val * 100.0),
-            AxisMode::SpotVsTime => format!("{val:.2}y"),
+            AxisMode::SpotVsTime | AxisMode::StrikeVsMaturity => format!("{val:.2}y"),
         };
         if let Some(p) = ctx.camera.project_to_screen(world, ctx.rect) {
             paint_pill_label(
@@ -183,6 +185,7 @@ pub fn draw_3d_axis_labels(ui: &egui::Ui, ctx: &OverlayContext<'_>) {
     let z_title = match ctx.axis_mode {
         AxisMode::SpotVsVol => "Vol ->",
         AxisMode::SpotVsTime => "Time ->",
+        AxisMode::StrikeVsMaturity => "Maturity ->",
     };
     if let Some(p) = ctx
         .camera
@@ -234,7 +237,7 @@ fn draw_y_axis_labels(
         paint_pill_label(
             painter,
             p,
-            &format!("{} ^", ctx.surface.metric.label()),
+            &format!("{} ^", ctx.surface.z_label),
             title_font,
             y_col,
             bg,
@@ -246,6 +249,9 @@ fn draw_y_axis_labels(
 /// Projects a clear marker onto the 3D surface at the portfolio's reference starting point
 /// `(S0, Vol0)` or `(S0, t=0)` whenever it lies inside the current grid.
 pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, base_market: &MarketData) {
+    if ctx.axis_mode == AxisMode::StrikeVsMaturity || ctx.surface.z_label.contains("Vol (%)") {
+        return;
+    }
     let x_min = ctx.surface.x_axis.first().copied().unwrap_or(0.0);
     let x_max = ctx.surface.x_axis.last().copied().unwrap_or(1.0);
     let z_min = ctx.surface.y_axis.first().copied().unwrap_or(0.0);
@@ -258,6 +264,7 @@ pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, base_mar
             (v, format!("Start ({ref_x:.0}, {:.0}%)", v * 100.0))
         }
         AxisMode::SpotVsTime => (0.0_f32, format!("Start ({ref_x:.0}, t=0)")),
+        AxisMode::StrikeVsMaturity => return,
     };
 
     if ref_x < x_min || ref_x > x_max || ref_z < z_min || ref_z > z_max {

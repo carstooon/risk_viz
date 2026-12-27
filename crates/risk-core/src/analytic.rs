@@ -327,6 +327,7 @@ pub fn reference_market() -> Result<MarketData, DomainError> {
             CashDividend::new(0.75, 2.0)?,
         ])?,
         flat_vol: Volatility::new(0.20)?,
+        vol_surface: None,
     })
 }
 

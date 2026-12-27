@@ -187,6 +187,7 @@ pub struct RiskSurface {
     pub metric: RiskMetric,
     pub x_label: &'static str,
     pub y_label: &'static str,
+    pub z_label: &'static str,
     pub x_axis: Vec<f32>,
     pub y_axis: Vec<f32>,
     pub values: Vec<f32>,
@@ -320,6 +321,26 @@ pub(crate) fn build_surface(
     y_f64: &[f64],
     values: Vec<f32>,
 ) -> RiskSurface {
+    build_custom_surface(
+        metric,
+        x_label,
+        y_label,
+        metric.label(),
+        x_f64,
+        y_f64,
+        values,
+    )
+}
+
+pub(crate) fn build_custom_surface(
+    metric: RiskMetric,
+    x_label: &'static str,
+    y_label: &'static str,
+    z_label: &'static str,
+    x_f64: &[f64],
+    y_f64: &[f64],
+    values: Vec<f32>,
+) -> RiskSurface {
     let mut min_value = f32::INFINITY;
     let mut max_value = f32::NEG_INFINITY;
     for &v in &values {
@@ -335,6 +356,7 @@ pub(crate) fn build_surface(
         metric,
         x_label,
         y_label,
+        z_label,
         x_axis: x_f64.iter().map(|&x| x as f32).collect(),
         y_axis: y_f64.iter().map(|&y| y as f32).collect(),
         values,

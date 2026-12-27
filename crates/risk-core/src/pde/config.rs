@@ -6,6 +6,7 @@ use crate::{
     market::{CashDividend, YieldCurve},
     pde::tridiag::ThomasWorkspace,
     types::TailThreshold,
+    vol::local_vol::{LocalVolConfig, LocalVolSurface, VolStickyRule},
 };
 
 /// Left-tail convention when mapping `V(S, t_i^-) = V(S_post, t_i^+)` across a discrete
@@ -77,6 +78,8 @@ pub struct PdeConfig {
     rannacher_half_steps: usize,
     stretch_factor: f64,
     dividend_policy: DividendPolicy,
+    sticky_rule: VolStickyRule,
+    local_vol_config: LocalVolConfig,
 }
 
 impl Default for PdeConfig {
@@ -96,6 +99,8 @@ impl PdeConfig {
             rannacher_half_steps: 4,
             stretch_factor: 0.15,
             dividend_policy: DividendPolicy::FlooredCash,
+            sticky_rule: VolStickyRule::StickyStrike,
+            local_vol_config: LocalVolConfig::DEFAULT,
         }
     }
 
@@ -109,6 +114,8 @@ impl PdeConfig {
             rannacher_half_steps: 4,
             stretch_factor: 0.15,
             dividend_policy: DividendPolicy::FlooredCash,
+            sticky_rule: VolStickyRule::StickyStrike,
+            local_vol_config: LocalVolConfig::DEFAULT,
         }
     }
 
@@ -146,6 +153,8 @@ impl PdeConfig {
             rannacher_half_steps,
             stretch_factor,
             dividend_policy,
+            sticky_rule: VolStickyRule::StickyStrike,
+            local_vol_config: LocalVolConfig::DEFAULT,
         })
     }
 
@@ -153,6 +162,20 @@ impl PdeConfig {
     #[must_use]
     pub const fn with_dividend_policy(mut self, dividend_policy: DividendPolicy) -> Self {
         self.dividend_policy = dividend_policy;
+        self
+    }
+
+    /// Returns a copy with the requested [`VolStickyRule`].
+    #[must_use]
+    pub const fn with_sticky_rule(mut self, sticky_rule: VolStickyRule) -> Self {
+        self.sticky_rule = sticky_rule;
+        self
+    }
+
+    /// Returns a copy with the requested [`LocalVolConfig`].
+    #[must_use]
+    pub const fn with_local_vol_config(mut self, local_vol_config: LocalVolConfig) -> Self {
+        self.local_vol_config = local_vol_config;
         self
     }
 
@@ -184,6 +207,16 @@ impl PdeConfig {
     #[inline]
     pub const fn dividend_policy(self) -> DividendPolicy {
         self.dividend_policy
+    }
+
+    #[inline]
+    pub const fn sticky_rule(self) -> VolStickyRule {
+        self.sticky_rule
+    }
+
+    #[inline]
+    pub const fn local_vol_config(self) -> LocalVolConfig {
+        self.local_vol_config
     }
 }
 
@@ -289,10 +322,40 @@ impl PdeSnapshotSet {
     }
 }
 
+/// Volatility model input passed into internal PDE kernels.
+#[derive(Clone, Copy)]
+pub(crate) enum PdeVol<'a> {
+    Flat(f64),
+    Local {
+        surface: &'a LocalVolSurface,
+        ref_vol: f64,
+    },
+}
+
+impl PdeVol<'_> {
+    /// Conservative reference volatility for spatial domain sizing and finite-difference bumps.
+    #[inline]
+    pub(crate) const fn ref_vol(self) -> f64 {
+        match self {
+            Self::Flat(sigma) => sigma,
+            Self::Local { ref_vol, .. } => ref_vol,
+        }
+    }
+
+    /// Base ATM volatility used as the center of parallel vol shifts.
+    #[inline]
+    pub(crate) fn base_atm_vol(self) -> f64 {
+        match self {
+            Self::Flat(sigma) => sigma,
+            Self::Local { surface, .. } => surface.iv_surface().base_atm_vol(),
+        }
+    }
+}
+
 /// Borrowed market inputs for internal PDE kernels (already shifted to `t = 0` or absolute).
 #[derive(Clone, Copy)]
 pub(crate) struct PdeMarket<'a> {
-    pub(crate) vol: f64,
+    pub(crate) vol: PdeVol<'a>,
     pub(crate) discount_curve: &'a YieldCurve,
     pub(crate) borrow_curve: &'a YieldCurve,
     /// Validated strictly increasing discrete cash dividends.

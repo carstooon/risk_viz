@@ -33,4 +33,13 @@ pub enum DomainError {
 
     #[error("PDE solver failed: {reason}")]
     PdeFailure { reason: &'static str },
+
+    #[error("arbitrage violation: {reason}")]
+    ArbitrageViolation { reason: &'static str },
+
+    #[error("implied volatility inversion failed: {reason}")]
+    ImpliedVolFailure { reason: &'static str },
+
+    #[error("volatility surface calibration failed: {reason}")]
+    CalibrationFailure { reason: &'static str },
 }

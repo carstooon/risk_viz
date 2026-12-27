@@ -205,6 +205,67 @@ pub fn pchip_eval(xs: &[f64], ys: &[f64], slopes: &[f64], x: f64) -> f64 {
     h00 * ys[i] + h10 * h * slopes[i] + h01 * ys[i + 1] + h11 * h * slopes[i + 1]
 }
 
+/// Computes natural (`m[0] = m[n-1] = 0`) `C^2` cubic spline second-derivative coefficients `m_out`
+/// on strictly increasing knots `xs` (`n >= 3`) using the tridiagonal Thomas solver.
+///
+/// # Errors
+/// Returns [`DomainError::PdeFailure`] if slice lengths mismatch, `n < 3`, or the system fails.
+pub fn natural_cubic_spline_coeffs(
+    xs: &[f64],
+    ys: &[f64],
+    m_out: &mut [f64],
+    ws: &mut ThomasWorkspace,
+) -> Result<(), DomainError> {
+    let n = xs.len();
+    if n < 3 || ys.len() != n || m_out.len() != n {
+        return Err(DomainError::PdeFailure {
+            reason: "natural cubic spline requires n >= 3 and matching slice lengths",
+        });
+    }
+    let inner = n - 2;
+    let mut lower = vec![0.0; inner];
+    let mut diag = vec![0.0; inner];
+    let mut upper = vec![0.0; inner];
+    let mut rhs = vec![0.0; inner];
+
+    for k in 0..inner {
+        let i = k + 1;
+        let h_prev = xs[i] - xs[i - 1];
+        let h_next = xs[i + 1] - xs[i];
+        lower[k] = if k > 0 { h_prev } else { 0.0 };
+        diag[k] = 2.0 * (h_prev + h_next);
+        upper[k] = if k + 1 < inner { h_next } else { 0.0 };
+        rhs[k] = 6.0 * ((ys[i + 1] - ys[i]) / h_next - (ys[i] - ys[i - 1]) / h_prev);
+    }
+
+    m_out[0] = 0.0;
+    m_out[n - 1] = 0.0;
+    solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut m_out[1..n - 1], ws)
+}
+
+/// Evaluates a `C^2` natural cubic spline and its exact first and second derivatives `(val, d1, d2)`
+/// at `x` (clamped safely to `[xs[0], xs[n-1]]`).
+#[inline]
+pub fn natural_cubic_spline_eval_jet(xs: &[f64], ys: &[f64], m: &[f64], x: f64) -> (f64, f64, f64) {
+    let n = xs.len();
+    debug_assert!(n >= 3);
+    let x_clamped = x.clamp(xs[0], xs[n - 1]);
+    let idx = xs.partition_point(|&xk| xk < x_clamped);
+    let i = idx.saturating_sub(1).min(n - 2);
+
+    let h = xs[i + 1] - xs[i];
+    let a = (xs[i + 1] - x_clamped) / h;
+    let b = (x_clamped - xs[i]) / h;
+    let h2_6 = (h * h) / 6.0;
+
+    let val =
+        a * ys[i] + b * ys[i + 1] + ((a * a * a - a) * m[i] + (b * b * b - b) * m[i + 1]) * h2_6;
+    let d1 = (ys[i + 1] - ys[i]) / h
+        + (-(3.0 * a * a - 1.0) * m[i] + (3.0 * b * b - 1.0) * m[i + 1]) * (h / 6.0);
+    let d2 = a * m[i] + b * m[i + 1];
+    (val, d1, d2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +358,45 @@ mod tests {
             assert!(
                 (got - expected).abs() < 1e-2,
                 "PCHIP quadratic error at x={x}: got {got}, expected {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn natural_cubic_spline_matches_derivatives_on_smooth_function() {
+        // f(x) = 2x^3 - 3x^2 + x - 5 has linear f''(x) = 12x - 6; on a uniform grid, interior
+        // points with natural BCs match a quadratic/linear function exactly when f''(edges)=0.
+        let xs: Vec<f64> = (0..=10).map(|i| 70.0 + 6.0 * f64::from(i)).collect();
+        let f = |x: f64| {
+            let u = (x - 100.0) / 30.0;
+            u * (1.0 - u * u) * 0.5 + 3.0 // f''(-1) = 3, f''(1) = -3 -> check sine instead
+        };
+        let _ = f;
+        let ys: Vec<f64> = xs
+            .iter()
+            .map(|&x| {
+                let u = (x - 70.0) / 60.0;
+                (std::f64::consts::PI * u).sin()
+            })
+            .collect();
+        let mut m = vec![0.0; xs.len()];
+        let mut ws = ThomasWorkspace::new();
+        natural_cubic_spline_coeffs(&xs, &ys, &mut m, &mut ws).unwrap();
+
+        let w = std::f64::consts::PI / 60.0;
+        for x in [78.0, 89.5, 100.0, 111.2, 122.0] {
+            let u = x - 70.0;
+            let (v, d1, d2) = natural_cubic_spline_eval_jet(&xs, &ys, &m, x);
+            assert!((v - (w * u).sin()).abs() < 1e-4, "val mismatch at {x}");
+            assert!(
+                (d1 - w * (w * u).cos()).abs() < 1e-4,
+                "d1 mismatch at {x}: got {d1}, expected {}",
+                w * (w * u).cos()
+            );
+            assert!(
+                (d2 + w * w * (w * u).sin()).abs() < 1e-4,
+                "d2 mismatch at {x}: got {d2}, expected {}",
+                -w * w * (w * u).sin()
             );
         }
     }
