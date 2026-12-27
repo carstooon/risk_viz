@@ -7,13 +7,15 @@ use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use glam::Vec3;
 use risk_core::{
-    AxisSpec, MarketData, PortfolioSoA, RiskMetric, RiskSurface, SurfaceAxes, TimeToMaturity,
-    Volatility, evaluate_analytic_surface, reference_issuer_portfolio, reference_market,
+    AxisSpec, Greeks, MarketData, PortfolioSoA, RiskMetric, RiskSurface, SurfaceAxes,
+    TimeToMaturity, Volatility, evaluate_analytic_surface, price_portfolio_at_market,
+    reference_market,
 };
 
 use crate::camera::OrbitCamera;
 use crate::colormap::{diverging_rgb, to_color32};
 use crate::mesh::{MeshOptions, SurfaceMesh, build_surface_mesh};
+use crate::portfolio_manager::PortfolioManager;
 use crate::renderer::{CameraUniform, SurfacePaintCallback};
 
 /// Interactive axis layout mode.
@@ -68,7 +70,10 @@ impl Default for ScenarioState {
 /// Real-time 3D portfolio risk landscape application.
 pub struct RiskVizApp {
     base_market: MarketData,
+    portfolio_manager: PortfolioManager,
+    show_portfolio_manager: bool,
     portfolio: PortfolioSoA,
+    start_greeks: Greeks,
     state: ScenarioState,
     camera: OrbitCamera,
     surface: RiskSurface,
@@ -98,7 +103,12 @@ impl RiskVizApp {
     /// Returns an error string if the initial reference market/portfolio fails validation.
     pub fn try_new() -> Result<Self, String> {
         let base_market = reference_market().map_err(|e| e.to_string())?;
-        let portfolio = reference_issuer_portfolio(&base_market).map_err(|e| e.to_string())?;
+        let mut portfolio_manager =
+            PortfolioManager::from_reference(&base_market).map_err(|e| e.to_string())?;
+        let portfolio = portfolio_manager
+            .build_portfolio(&base_market)
+            .map_err(|e| e.to_string())?;
+        let start_greeks = price_portfolio_at_market(&portfolio, &base_market);
         let state = ScenarioState::default();
 
         let (surface, compute_ms) =
@@ -109,7 +119,10 @@ impl RiskVizApp {
 
         Ok(Self {
             base_market,
+            portfolio_manager,
+            show_portfolio_manager: false,
             portfolio,
+            start_greeks,
             state,
             camera: OrbitCamera::default(),
             surface,
@@ -121,6 +134,19 @@ impl RiskVizApp {
             last_frame_instant: Instant::now(),
             last_error: None,
         })
+    }
+
+    fn rebuild_portfolio_and_surface(&mut self) {
+        match self.portfolio_manager.build_portfolio(&self.base_market) {
+            Ok(portfolio) => {
+                self.start_greeks = price_portfolio_at_market(&portfolio, &self.base_market);
+                self.portfolio = portfolio;
+                self.recompute_surface();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
     }
 
     fn recompute_surface(&mut self) {
@@ -173,7 +199,7 @@ impl RiskVizApp {
 
             ui.add_space(10.0);
             ui.separator();
-            draw_portfolio_summary(ui);
+            self.draw_portfolio_panel_summary(ui);
         });
 
         let core_changed = self.state.metric != prev.metric
@@ -487,6 +513,15 @@ impl eframe::App for RiskVizApp {
             .show(ui, |ui| {
                 self.draw_viewport(ui);
             });
+
+        if self.portfolio_manager.show_window(
+            ui.ctx(),
+            &mut self.show_portfolio_manager,
+            &self.base_market,
+            self.start_greeks,
+        ) {
+            self.rebuild_portfolio_and_surface();
+        }
     }
 }
 
@@ -809,18 +844,56 @@ fn sample_surface(surface: &RiskSurface, fx: f32, fz: f32) -> f32 {
     top + tz * (bot - top)
 }
 
-fn draw_portfolio_summary(ui: &mut egui::Ui) {
-    ui.label(egui::RichText::new("Reference Issuer Portfolio").strong());
-    ui.label(
-        egui::RichText::new(
-            "S0=100, Vol=20%, Curve 2.5%..3.8%, q=0.5%\n\
-             Divs: 2.0 @ 0.25y, 2.0 @ 0.75y\n\
-             • -10x 1Y 90-Put (downside)\n\
-             • -50x 6M 95-Digital Put (pin-risk)\n\
-             • Long 1Y 105-Call (Vega hedge)\n\
-             • Short Underlying (Delta hedge)",
-        )
-        .small()
-        .color(Color32::from_gray(175)),
-    );
+impl RiskVizApp {
+    fn draw_portfolio_panel_summary(&mut self, ui: &mut egui::Ui) {
+        let title = if self.portfolio_manager.is_reference() {
+            "Portfolio (Reference)"
+        } else {
+            "Portfolio (Custom)"
+        };
+        ui.label(egui::RichText::new(title).strong());
+
+        let hedge_status = match (
+            self.portfolio_manager.has_vega_hedge(),
+            self.portfolio_manager.has_delta_hedge(),
+        ) {
+            (true, true) => "Delta + Vega hedged",
+            (false, true) => "Delta hedged",
+            (true, false) => "Vega hedged",
+            (false, false) => "Unhedged",
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{} legs | {}\nDelta {:+.2} | Vega {:+.2} | Gamma {:+.3}",
+                self.portfolio_manager.user_leg_count(),
+                hedge_status,
+                self.start_greeks.delta,
+                self.start_greeks.vega,
+                self.start_greeks.gamma,
+            ))
+            .small()
+            .color(Color32::from_gray(175)),
+        );
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let label = if self.show_portfolio_manager {
+                "Hide Manager"
+            } else {
+                "Portfolio Manager..."
+            };
+            if ui.button(label).clicked() {
+                self.show_portfolio_manager = !self.show_portfolio_manager;
+            }
+            if !self.portfolio_manager.is_reference()
+                && ui.button("Reset Ref").clicked()
+                && self
+                    .portfolio_manager
+                    .reset_to_reference(&self.base_market)
+                    .is_ok()
+            {
+                self.rebuild_portfolio_and_surface();
+            }
+        });
+    }
 }

@@ -4,6 +4,7 @@
 
 pub mod analytic;
 pub mod error;
+pub mod hedge;
 pub mod market;
 pub mod math;
 pub mod portfolio;
@@ -15,6 +16,9 @@ pub use analytic::{
     reference_market,
 };
 pub use error::DomainError;
+pub use hedge::{
+    HedgeSolution, VegaHedgeInstrument, apply_hedge, solve_delta_hedge, solve_delta_vega_hedge,
+};
 pub use market::{CashDividend, DividendSchedule, MarketData, YieldCurve};
 pub use portfolio::{AnalyticKind, Greeks, PortfolioSoA, RiskMetric};
 pub use surface::{AxisSpec, RiskSurface, SurfaceAxes, evaluate_analytic_surface};

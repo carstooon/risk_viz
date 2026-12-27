@@ -381,34 +381,29 @@ pub fn reference_market() -> Result<MarketData, DomainError> {
 /// # Errors
 /// Returns [`DomainError`] if any parameter is invalid.
 pub fn reference_issuer_portfolio(market: &MarketData) -> Result<PortfolioSoA, DomainError> {
-    let mut portfolio = PortfolioSoA::with_capacity(4);
+    let mut base = PortfolioSoA::with_capacity(4);
 
     // Core structured-product issuer liabilities
-    let put_k = Strike::new(90.0)?;
-    let put_t = TimeToMaturity::new(1.0)?;
-    let dig_k = Strike::new(95.0)?;
-    let dig_t = TimeToMaturity::new(0.5)?;
-    let hedge_k = Strike::new(105.0)?;
-    let hedge_t = TimeToMaturity::new(1.0)?;
+    base.add_option(
+        AnalyticKind::VanillaPut,
+        Strike::new(90.0)?,
+        TimeToMaturity::new(1.0)?,
+        -10.0,
+    )?;
+    base.add_option(
+        AnalyticKind::DigitalPut,
+        Strike::new(95.0)?,
+        TimeToMaturity::new(0.5)?,
+        -50.0,
+    )?;
 
-    portfolio.add_option(AnalyticKind::VanillaPut, put_k, put_t, -10.0)?;
-    portfolio.add_option(AnalyticKind::DigitalPut, dig_k, dig_t, -50.0)?;
-
-    // Size vanilla call hedge for exact initial Vega neutrality
-    let unhedged = price_portfolio_at_market(&portfolio, market);
-    let hedge_greeks = price_option(AnalyticKind::VanillaCall, hedge_k, hedge_t, market);
-    let vega_hedge_qty = -unhedged.vega / hedge_greeks.vega;
-    portfolio.add_option(AnalyticKind::VanillaCall, hedge_k, hedge_t, vega_hedge_qty)?;
-
-    // Size underlying shares for exact initial Delta neutrality
-    let vega_hedged = price_portfolio_at_market(&portfolio, market);
-    portfolio.add_underlying(-vega_hedged.delta)?;
-
-    // Offset initial PV with cash so PV represents clean mark-to-market PnL
-    let delta_vega_hedged = price_portfolio_at_market(&portfolio, market);
-    portfolio.add_cash(-delta_vega_hedged.pv)?;
-
-    Ok(portfolio)
+    let vega_hedge = crate::hedge::VegaHedgeInstrument::new(
+        AnalyticKind::VanillaCall,
+        Strike::new(105.0)?,
+        TimeToMaturity::new(1.0)?,
+    );
+    let solution = crate::hedge::solve_delta_vega_hedge(&base, vega_hedge, market)?;
+    crate::hedge::apply_hedge(&base, Some(vega_hedge), solution, true)
 }
 
 #[cfg(test)]

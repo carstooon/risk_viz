@@ -24,4 +24,7 @@ pub enum DomainError {
 
     #[error("invalid grid specification: {reason}")]
     InvalidGrid { reason: &'static str },
+
+    #[error("hedge calculation failed: {reason}")]
+    HedgeFailure { reason: &'static str },
 }

@@ -155,6 +155,26 @@ pub enum AnalyticKind {
     DigitalPut,
 }
 
+impl AnalyticKind {
+    /// All analytical payoff kinds in display order.
+    pub const ALL: [Self; 4] = [
+        Self::VanillaCall,
+        Self::VanillaPut,
+        Self::DigitalCall,
+        Self::DigitalPut,
+    ];
+
+    /// Human-readable label for UI and reports.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VanillaCall => "Vanilla Call",
+            Self::VanillaPut => "Vanilla Put",
+            Self::DigitalCall => "Digital Call",
+            Self::DigitalPut => "Digital Put",
+        }
+    }
+}
+
 /// Structure-of-Arrays (`SoA`) single-underlying option portfolio for cache-friendly evaluation.
 ///
 /// All numeric invariants (positive strikes, non-negative maturities, finite quantities) are
