@@ -4,74 +4,34 @@ use rayon::prelude::*;
 
 use crate::{
     DomainError,
-    analytic::price_portfolio_slices,
+    analytic::{MarketSlice, price_portfolio_slices},
     market::MarketData,
     portfolio::{PortfolioSoA, RiskMetric},
-    types::{TimeToMaturity, Volatility},
+    types::{TimeAdvance, Volatility},
 };
 
-/// Validated uniform axis specification (`min < max`, `steps >= 2`, both endpoints finite).
+/// Internal shared representation for uniform 1D grid axes (`min < max`, `steps >= 2`, finite).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AxisSpec {
+struct UniformAxis {
     min: f64,
     max: f64,
     steps: usize,
 }
 
-impl AxisSpec {
-    /// Creates a validated axis specification for a strictly positive domain (`min > 0`, `min < max`).
-    ///
-    /// # Errors
-    /// Returns an error if bounds are non-finite, `min <= 0.0`, `min >= max`, or `steps < 2`.
-    pub fn positive(min: f64, max: f64, steps: usize) -> Result<Self, DomainError> {
-        if !min.is_finite() {
-            return Err(DomainError::NotFinite {
-                name: "axis_min",
-                value: min,
-            });
-        }
-        if !max.is_finite() {
-            return Err(DomainError::NotFinite {
-                name: "axis_max",
-                value: max,
-            });
-        }
-        if min <= 0.0 {
-            return Err(DomainError::NotPositive {
-                name: "axis_min",
-                value: min,
-            });
-        }
-        Self::check_order_and_steps(min, max, steps)
-    }
-
-    /// Creates a validated axis specification for a non-negative domain (`min >= 0`, `min < max`).
-    ///
-    /// # Errors
-    /// Returns an error if bounds are non-finite, `min < 0.0`, `min >= max`, or `steps < 2`.
-    pub fn non_negative(min: f64, max: f64, steps: usize) -> Result<Self, DomainError> {
-        if !min.is_finite() {
-            return Err(DomainError::NotFinite {
-                name: "axis_min",
-                value: min,
-            });
-        }
-        if !max.is_finite() {
-            return Err(DomainError::NotFinite {
-                name: "axis_max",
-                value: max,
-            });
-        }
-        if min < 0.0 {
-            return Err(DomainError::Negative {
-                name: "axis_min",
-                value: min,
-            });
-        }
-        Self::check_order_and_steps(min, max, steps)
-    }
-
+impl UniformAxis {
     fn check_order_and_steps(min: f64, max: f64, steps: usize) -> Result<Self, DomainError> {
+        if !min.is_finite() {
+            return Err(DomainError::NotFinite {
+                name: "axis_min",
+                value: min,
+            });
+        }
+        if !max.is_finite() {
+            return Err(DomainError::NotFinite {
+                name: "axis_max",
+                value: max,
+            });
+        }
         if min >= max {
             return Err(DomainError::InvalidGrid {
                 reason: "axis min must be strictly less than max",
@@ -86,30 +46,118 @@ impl AxisSpec {
     }
 
     #[inline]
+    fn value_at(self, i: usize) -> f64 {
+        let frac = i as f64 / (self.steps - 1) as f64;
+        self.min + frac * (self.max - self.min)
+    }
+
+    fn ticks(self) -> Vec<f64> {
+        (0..self.steps).map(|i| self.value_at(i)).collect()
+    }
+}
+
+/// Validated uniform axis over a strictly positive domain (`0 < min < max`, `steps >= 2`).
+///
+/// Used for Spot and Volatility scenario axes so zero or negative grid points are impossible
+/// at compile time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PositiveAxis(UniformAxis);
+
+impl PositiveAxis {
+    /// Creates a validated strictly positive uniform axis.
+    ///
+    /// # Errors
+    /// Returns an error if bounds are non-finite, `min <= 0.0`, `min >= max`, or `steps < 2`.
+    pub fn new(min: f64, max: f64, steps: usize) -> Result<Self, DomainError> {
+        let axis = UniformAxis::check_order_and_steps(min, max, steps)?;
+        if axis.min <= 0.0 {
+            return Err(DomainError::NotPositive {
+                name: "axis_min",
+                value: axis.min,
+            });
+        }
+        Ok(Self(axis))
+    }
+
+    #[inline]
     pub const fn min(self) -> f64 {
-        self.min
+        self.0.min
     }
 
     #[inline]
     pub const fn max(self) -> f64 {
-        self.max
+        self.0.max
     }
 
     #[inline]
     pub const fn steps(self) -> usize {
-        self.steps
+        self.0.steps
     }
 
     /// Evaluates the coordinate at index `i` in `0..steps`.
     #[inline]
     pub fn value_at(self, i: usize) -> f64 {
-        let frac = i as f64 / (self.steps - 1) as f64;
-        self.min + frac * (self.max - self.min)
+        self.0.value_at(i)
     }
 
     /// Materializes all axis coordinates as `f64`.
     pub fn ticks(self) -> Vec<f64> {
-        (0..self.steps).map(|i| self.value_at(i)).collect()
+        self.0.ticks()
+    }
+}
+
+/// Validated uniform axis over a non-negative domain (`0 <= min < max`, `steps >= 2`).
+///
+/// Used for calendar time-advance scenario axes where `t = 0` is a valid starting point.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NonNegativeAxis(UniformAxis);
+
+impl NonNegativeAxis {
+    /// Creates a validated non-negative uniform axis.
+    ///
+    /// # Errors
+    /// Returns an error if bounds are non-finite, `min < 0.0`, `min >= max`, or `steps < 2`.
+    pub fn new(min: f64, max: f64, steps: usize) -> Result<Self, DomainError> {
+        let axis = UniformAxis::check_order_and_steps(min, max, steps)?;
+        if axis.min < 0.0 {
+            return Err(DomainError::Negative {
+                name: "axis_min",
+                value: axis.min,
+            });
+        }
+        Ok(Self(axis))
+    }
+
+    #[inline]
+    pub const fn min(self) -> f64 {
+        self.0.min
+    }
+
+    #[inline]
+    pub const fn max(self) -> f64 {
+        self.0.max
+    }
+
+    #[inline]
+    pub const fn steps(self) -> usize {
+        self.0.steps
+    }
+
+    /// Evaluates the coordinate at index `i` in `0..steps`.
+    #[inline]
+    pub fn value_at(self, i: usize) -> f64 {
+        self.0.value_at(i)
+    }
+
+    /// Infallibly converts the coordinate at index `i` into a [`TimeAdvance`].
+    #[inline]
+    pub fn time_advance_at(self, i: usize) -> TimeAdvance {
+        TimeAdvance::from_non_negative_raw(self.0.value_at(i))
+    }
+
+    /// Materializes all axis coordinates as `f64`.
+    pub fn ticks(self) -> Vec<f64> {
+        self.0.ticks()
     }
 }
 
@@ -118,14 +166,14 @@ impl AxisSpec {
 pub enum SurfaceAxes {
     /// Spot (`X`) vs. Volatility (`Y`) at a fixed calendar time advance `time_advance`.
     SpotVsVol {
-        spot: AxisSpec,
-        vol: AxisSpec,
-        time_advance: TimeToMaturity,
+        spot: PositiveAxis,
+        vol: PositiveAxis,
+        time_advance: TimeAdvance,
     },
     /// Spot (`X`) vs. Time Advance (`Y`, moving valuation date forward by `dt`) at fixed `vol`.
     SpotVsTime {
-        spot: AxisSpec,
-        time_advance: AxisSpec,
+        spot: PositiveAxis,
+        time_advance: NonNegativeAxis,
         vol: Volatility,
     },
 }
@@ -193,9 +241,9 @@ pub fn evaluate_analytic_surface(
 fn eval_spot_vs_vol(
     portfolio: &PortfolioSoA,
     market: &MarketData,
-    spot_axis: AxisSpec,
-    vol_axis: AxisSpec,
-    time_advance: TimeToMaturity,
+    spot_axis: PositiveAxis,
+    vol_axis: PositiveAxis,
+    time_advance: TimeAdvance,
     metric: RiskMetric,
 ) -> RiskSurface {
     let spots = spot_axis.ticks();
@@ -211,15 +259,14 @@ fn eval_spot_vs_vol(
     values.par_chunks_mut(nx).enumerate().for_each(|(iy, row)| {
         let sigma = vols[iy];
         for (ix, cell) in row.iter_mut().enumerate() {
-            let g = price_portfolio_slices(
-                portfolio,
-                spots[ix],
-                sigma,
-                &shifted_market.discount_curve,
-                &shifted_market.borrow_curve,
-                &shifted_market.dividends,
-                time_shift,
-            );
+            let slice = MarketSlice {
+                spot: spots[ix],
+                vol: sigma,
+                discount_curve: &shifted_market.discount_curve,
+                borrow_curve: &shifted_market.borrow_curve,
+                dividends: &shifted_market.dividends,
+            };
+            let g = price_portfolio_slices(portfolio, slice, time_shift);
             *cell = g.metric(metric) as f32;
         }
     });
@@ -230,8 +277,8 @@ fn eval_spot_vs_vol(
 fn eval_spot_vs_time(
     portfolio: &PortfolioSoA,
     market: &MarketData,
-    spot_axis: AxisSpec,
-    time_axis: AxisSpec,
+    spot_axis: PositiveAxis,
+    time_axis: NonNegativeAxis,
     vol: Volatility,
     metric: RiskMetric,
 ) -> RiskSurface {
@@ -243,23 +290,21 @@ fn eval_spot_vs_time(
 
     let mut values = vec![0.0_f32; nx * ny];
     values.par_chunks_mut(nx).enumerate().for_each(|(iy, row)| {
-        let dt = times[iy];
-        // AxisSpec::non_negative guarantees dt >= 0 and finite.
-        let ttm_shift = TimeToMaturity::new(dt).unwrap_or(TimeToMaturity::ZERO);
-        let shifted_discount = market.discount_curve.advance_time(ttm_shift);
-        let shifted_borrow = market.borrow_curve.advance_time(ttm_shift);
-        let shifted_divs = market.dividends.advance_time(ttm_shift);
+        let dt_advance = time_axis.time_advance_at(iy);
+        let dt = dt_advance.years();
+        let shifted_discount = market.discount_curve.advance_time(dt_advance);
+        let shifted_borrow = market.borrow_curve.advance_time(dt_advance);
+        let shifted_divs = market.dividends.advance_time(dt_advance);
 
         for (ix, cell) in row.iter_mut().enumerate() {
-            let g = price_portfolio_slices(
-                portfolio,
-                spots[ix],
-                sigma,
-                &shifted_discount,
-                &shifted_borrow,
-                &shifted_divs,
-                dt,
-            );
+            let slice = MarketSlice {
+                spot: spots[ix],
+                vol: sigma,
+                discount_curve: &shifted_discount,
+                borrow_curve: &shifted_borrow,
+                dividends: &shifted_divs,
+            };
+            let g = price_portfolio_slices(portfolio, slice, dt);
             *cell = g.metric(metric) as f32;
         }
     });
@@ -311,9 +356,9 @@ mod tests {
         let mkt = reference_market().unwrap();
         let pf = reference_issuer_portfolio(&mkt).unwrap();
         let axes = SurfaceAxes::SpotVsVol {
-            spot: AxisSpec::positive(75.0, 125.0, 11).unwrap(),
-            vol: AxisSpec::positive(0.10, 0.40, 7).unwrap(),
-            time_advance: TimeToMaturity::new(0.1).unwrap(),
+            spot: PositiveAxis::new(75.0, 125.0, 11).unwrap(),
+            vol: PositiveAxis::new(0.10, 0.40, 7).unwrap(),
+            time_advance: TimeAdvance::new(0.1).unwrap(),
         };
 
         let surface = evaluate_analytic_surface(&pf, &mkt, &axes, RiskMetric::Vanna);
@@ -328,8 +373,7 @@ mod tests {
                 let mut m = mkt.clone();
                 m.spot = Spot::new(f64::from(surface.x_axis[ix])).unwrap();
                 m.flat_vol = Volatility::new(f64::from(surface.y_axis[iy])).unwrap();
-                let direct =
-                    price_portfolio(&pf, &m, TimeToMaturity::new(0.1).unwrap()).vanna as f32;
+                let direct = price_portfolio(&pf, &m, TimeAdvance::new(0.1).unwrap()).vanna as f32;
                 let got = surface.get(ix, iy).unwrap();
                 assert!(
                     (got - direct).abs() <= 1e-4 * direct.abs().max(1.0),
@@ -349,8 +393,8 @@ mod tests {
         let pf = reference_issuer_portfolio(&mkt).unwrap();
         // Crosses ex-dividend at t = 0.25, digital expiry at t = 0.50, and second ex-div at 0.75
         let axes = SurfaceAxes::SpotVsTime {
-            spot: AxisSpec::positive(70.0, 130.0, 25).unwrap(),
-            time_advance: AxisSpec::non_negative(0.0, 0.9, 19).unwrap(),
+            spot: PositiveAxis::new(70.0, 130.0, 25).unwrap(),
+            time_advance: NonNegativeAxis::new(0.0, 0.9, 19).unwrap(),
             vol: mkt.flat_vol,
         };
 

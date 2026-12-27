@@ -4,7 +4,8 @@
 use eframe::egui::{self, Color32, RichText};
 use risk_core::{
     AnalyticKind, DomainError, Greeks, MarketData, PortfolioSoA, Strike, TimeToMaturity,
-    VegaHedgeInstrument, price_portfolio_at_market, solve_delta_hedge, solve_delta_vega_hedge,
+    VegaHedgeInstrument, reference_issuer_spec, solve_delta_hedge, solve_delta_vega_hedge,
+    zero_pv_cash_offset,
 };
 
 /// Editable option position managed in the UI before compilation into a validated `PortfolioSoA`.
@@ -74,25 +75,21 @@ impl PortfolioManager {
     /// # Errors
     /// Returns [`DomainError`] if reference hedge calculation fails.
     pub fn reset_to_reference(&mut self, market: &MarketData) -> Result<(), DomainError> {
-        self.user_legs = vec![
-            EditableLeg {
-                kind: AnalyticKind::VanillaPut,
-                quantity: -10.0,
-                strike: 90.0,
-                maturity: 1.0,
-            },
-            EditableLeg {
-                kind: AnalyticKind::DigitalPut,
-                quantity: -50.0,
-                strike: 95.0,
-                maturity: 0.5,
-            },
-        ];
+        let (legs, vega_hedge) = reference_issuer_spec()?;
+        self.user_legs = legs
+            .into_iter()
+            .map(|leg| EditableLeg {
+                kind: leg.kind,
+                quantity: leg.quantity,
+                strike: leg.strike.value(),
+                maturity: leg.maturity.years(),
+            })
+            .collect();
         self.manual_shares = 0.0;
         self.zero_initial_pv = true;
-        self.hedge_kind = AnalyticKind::VanillaCall;
-        self.hedge_strike = 105.0;
-        self.hedge_maturity = 1.0;
+        self.hedge_kind = vega_hedge.kind;
+        self.hedge_strike = vega_hedge.strike.value();
+        self.hedge_maturity = vega_hedge.maturity.years();
         self.apply_delta_vega_hedge(market)?;
         self.is_reference = true;
         self.last_error = None;
@@ -172,8 +169,7 @@ impl PortfolioManager {
         }
 
         if self.zero_initial_pv {
-            let pv = price_portfolio_at_market(&p, market).pv;
-            let offset = if pv.abs() > 1e-12 { -pv } else { 0.0 };
+            let offset = zero_pv_cash_offset(&p, market);
             self.auto_cash_offset = offset;
             if offset != 0.0 {
                 p.add_cash(offset)?;

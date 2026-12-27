@@ -1,6 +1,9 @@
 use crate::{
     DomainError,
-    types::{DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, TimeToMaturity, Volatility},
+    types::{
+        DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, TimeAdvance, TimeToMaturity,
+        Volatility,
+    },
 };
 
 /// Deterministic term structure of continuously compounded piecewise-constant forward rates `r(t)`.
@@ -24,16 +27,14 @@ pub struct YieldCurve {
 
 impl YieldCurve {
     /// Constructs a flat curve with a constant continuously compounded rate.
-    ///
-    /// # Errors
-    /// Returns [`DomainError::NotFinite`] if `rate` is non-finite.
-    pub fn flat(rate: f64) -> Result<Self, DomainError> {
-        let r = Rate::new(rate)?.value();
-        Ok(Self {
+    #[must_use]
+    pub fn flat(rate: Rate) -> Self {
+        let r = rate.value();
+        Self {
             times: vec![1.0],
             forward_rates: vec![r],
             cumulative_integrals: vec![r],
-        })
+        }
     }
 
     /// Constructs a curve from piecewise-constant forward rate pillars `(t_k, r_k)`.
@@ -117,7 +118,13 @@ impl YieldCurve {
 
     /// Instantaneous forward rate `r(t)` at time `t >= 0` (used per step in PDE solvers).
     #[inline]
-    pub fn forward_rate(&self, t: f64) -> f64 {
+    pub fn forward_rate(&self, t: TimeToMaturity) -> Rate {
+        Rate::from_finite_raw(self.forward_rate_raw(t.years()))
+    }
+
+    /// Internal hot-path forward rate lookup on a validated non-negative time `t`.
+    #[inline]
+    pub(crate) fn forward_rate_raw(&self, t: f64) -> f64 {
         if self.times.len() == 1 || t <= self.times[0] {
             return self.forward_rates[0];
         }
@@ -129,9 +136,15 @@ impl YieldCurve {
         }
     }
 
-    /// Integral `integral_0^t r(u) du` for `t >= 0` (returns `0.0` for `t <= 0.0`).
+    /// Integral `integral_0^t r(u) du` for `t >= 0`.
     #[inline]
-    pub fn integral(&self, t: f64) -> f64 {
+    pub fn integral(&self, t: TimeToMaturity) -> f64 {
+        self.integral_raw(t.years())
+    }
+
+    /// Internal hot-path integral evaluation on a validated non-negative time `t`.
+    #[inline]
+    pub(crate) fn integral_raw(&self, t: f64) -> f64 {
         if t <= 0.0 {
             return 0.0;
         }
@@ -154,27 +167,28 @@ impl YieldCurve {
     /// Discount factor `P(0, t) = exp(-integral_0^t r(u) du)`.
     #[inline]
     pub fn discount_factor(&self, t: TimeToMaturity) -> DiscountFactor {
-        DiscountFactor::from_integral(self.integral(t.years()))
+        DiscountFactor::from_integral(self.integral_raw(t.years()))
     }
 
     /// Effective continuously compounded zero rate `r_bar(T) = (1/T) * integral_0^T r(u) du`.
     ///
     /// At `T == 0`, returns the instantaneous short rate `r(0+)`.
     #[inline]
-    pub fn zero_rate(&self, t: TimeToMaturity) -> f64 {
-        if t.is_expired() {
+    pub fn zero_rate(&self, t: TimeToMaturity) -> Rate {
+        let z = if t.is_expired() {
             self.forward_rates[0]
         } else {
-            self.integral(t.years()) / t.years()
-        }
+            self.integral_raw(t.years()) / t.years()
+        };
+        Rate::from_finite_raw(z)
     }
 
     /// Returns a new curve shifted in parallel by `shift` (e.g., `+0.01` for +100 bps).
     ///
     /// # Errors
-    /// Returns [`DomainError::NotFinite`] if `shift` is non-finite.
-    pub fn parallel_shift(&self, shift: f64) -> Result<Self, DomainError> {
-        let delta = Rate::new(shift)?.value();
+    /// Returns [`DomainError::NotFinite`] if shifting overflows `f64`.
+    pub fn parallel_shift(&self, shift: Rate) -> Result<Self, DomainError> {
+        let delta = shift.value();
         let pillars: Vec<(f64, f64)> = self
             .times
             .iter()
@@ -187,7 +201,7 @@ impl YieldCurve {
     /// Shifts the curve forward in valuation time by `dt` (`t -> t - dt`),
     /// preserving the forward rate structure for remaining maturities.
     #[must_use]
-    pub fn advance_time(&self, dt: TimeToMaturity) -> Self {
+    pub fn advance_time(&self, dt: TimeAdvance) -> Self {
         let shift = dt.years();
         if shift == 0.0 || self.times.len() == 1 {
             return self.clone();
@@ -255,6 +269,18 @@ impl CashDividend {
     pub const fn amount(self) -> f64 {
         self.amount.value()
     }
+
+    /// Shifts this dividend earlier by `shift >= 0`, returning `None` once it has gone ex.
+    #[inline]
+    fn shift_earlier(self, shift: f64) -> Option<Self> {
+        let rem = self.ex_time.value() - shift;
+        PositiveF64::new(rem, "dividend_ex_time")
+            .ok()
+            .map(|ex_time| Self {
+                ex_time,
+                amount: self.amount,
+            })
+    }
 }
 
 /// Ordered schedule of discrete cash dividends `{(t_i, D_i)}` with `0 < t_1 < t_2 < ... < t_m`.
@@ -310,13 +336,23 @@ impl DividendSchedule {
         discount_curve: &YieldCurve,
         borrow_curve: &YieldCurve,
     ) -> f64 {
-        let t_mat = maturity.years();
+        self.escrowed_adjustment_raw(maturity.years(), discount_curve, borrow_curve)
+    }
+
+    /// Internal hot-path escrowed-dividend sum for a validated non-negative `tau`.
+    #[inline]
+    pub(crate) fn escrowed_adjustment_raw(
+        &self,
+        tau: f64,
+        discount_curve: &YieldCurve,
+        borrow_curve: &YieldCurve,
+    ) -> f64 {
         self.dividends
             .iter()
-            .take_while(|d| d.ex_time() <= t_mat)
+            .take_while(|d| d.ex_time() <= tau)
             .map(|d| {
                 let t = d.ex_time();
-                let net_integral = discount_curve.integral(t) - borrow_curve.integral(t);
+                let net_integral = discount_curve.integral_raw(t) - borrow_curve.integral_raw(t);
                 d.amount() * (-net_integral).exp()
             })
             .sum()
@@ -340,7 +376,7 @@ impl DividendSchedule {
 
     /// Advances valuation time by `dt`, dropping dividends that have already gone ex (`t_i <= dt`).
     #[must_use]
-    pub fn advance_time(&self, dt: TimeToMaturity) -> Self {
+    pub fn advance_time(&self, dt: TimeAdvance) -> Self {
         let shift = dt.years();
         if shift == 0.0 || self.dividends.is_empty() {
             return self.clone();
@@ -348,14 +384,7 @@ impl DividendSchedule {
         let dividends = self
             .dividends
             .iter()
-            .filter_map(|d| {
-                let rem = d.ex_time() - shift;
-                if rem > 0.0 {
-                    CashDividend::new(rem, d.amount()).ok()
-                } else {
-                    None
-                }
-            })
+            .filter_map(|d| d.shift_earlier(shift))
             .collect();
         Self { dividends }
     }
@@ -373,17 +402,15 @@ pub struct MarketData {
 
 impl MarketData {
     /// Creates a new market state with zero continuous borrow yield and no discrete dividends.
-    ///
-    /// # Errors
-    /// Returns an error if `discount_rate` is non-finite.
-    pub fn flat(spot: Spot, discount_rate: f64, flat_vol: Volatility) -> Result<Self, DomainError> {
-        Ok(Self {
+    #[must_use]
+    pub fn flat(spot: Spot, discount_rate: Rate, flat_vol: Volatility) -> Self {
+        Self {
             spot,
-            discount_curve: YieldCurve::flat(discount_rate)?,
-            borrow_curve: YieldCurve::flat(0.0)?,
+            discount_curve: YieldCurve::flat(discount_rate),
+            borrow_curve: YieldCurve::flat(Rate::ZERO),
             dividends: DividendSchedule::empty(),
             flat_vol,
-        })
+        }
     }
 
     /// Exact forward price `F(0, T)` consistent with `discount_curve`, `borrow_curve`, and
@@ -393,7 +420,8 @@ impl MarketData {
         let adj =
             self.dividends
                 .escrowed_adjustment(maturity, &self.discount_curve, &self.borrow_curve);
-        let growth = (self.discount_curve.integral(t) - self.borrow_curve.integral(t)).exp();
+        let growth =
+            (self.discount_curve.integral_raw(t) - self.borrow_curve.integral_raw(t)).exp();
         (self.spot.value() - adj) * growth
     }
 
@@ -402,7 +430,7 @@ impl MarketData {
     /// Note: Spot is left unchanged here; callers modeling deterministic ex-dividend spot drops
     /// or scenario grids specify `spot` explicitly on the evaluation axis.
     #[must_use]
-    pub fn advance_time(&self, dt: TimeToMaturity) -> Self {
+    pub fn advance_time(&self, dt: TimeAdvance) -> Self {
         Self {
             spot: self.spot,
             discount_curve: self.discount_curve.advance_time(dt),
@@ -425,7 +453,7 @@ mod tests {
         // Every input zero rate and discount factor must be reproduced to machine precision.
         for &(t, z) in &zero_pillars {
             let ttm = TimeToMaturity::new(t).unwrap();
-            let got_z = curve.zero_rate(ttm);
+            let got_z = curve.zero_rate(ttm).value();
             assert!(
                 (got_z - z).abs() < 1e-13,
                 "zero rate mismatch at t={t}: got {got_z}, expected {z}"
@@ -436,13 +464,14 @@ mod tests {
         }
 
         // Advancing time by dt must satisfy P(0, dt + tau) == P(0, dt) * P_shifted(0, tau).
-        let dt = TimeToMaturity::new(0.6).unwrap();
+        let dt = TimeAdvance::new(0.6).unwrap();
+        let dt_ttm = TimeToMaturity::new(0.6).unwrap();
         let shifted = curve.advance_time(dt);
         for tau in [0.1, 0.4, 1.5, 6.0] {
             let lhs = curve
                 .discount_factor(TimeToMaturity::new(dt.years() + tau).unwrap())
                 .value();
-            let rhs = curve.discount_factor(dt).value()
+            let rhs = curve.discount_factor(dt_ttm).value()
                 * shifted
                     .discount_factor(TimeToMaturity::new(tau).unwrap())
                     .value();
@@ -455,7 +484,7 @@ mod tests {
 
     #[test]
     fn yield_curve_supports_negative_rates_and_rejects_invalid_pillars() {
-        let neg = YieldCurve::flat(-0.005).unwrap();
+        let neg = YieldCurve::flat(Rate::new(-0.005).unwrap());
         let df = neg.discount_factor(TimeToMaturity::new(2.0).unwrap());
         assert!(df.value() > 1.0);
 
@@ -471,7 +500,7 @@ mod tests {
         assert!(DividendSchedule::new(vec![d2, d1]).is_err());
 
         let sched = DividendSchedule::new(vec![d1, d2]).unwrap();
-        let after_first = sched.advance_time(TimeToMaturity::new(0.30).unwrap());
+        let after_first = sched.advance_time(TimeAdvance::new(0.30).unwrap());
         assert_eq!(after_first.as_slice().len(), 1);
         assert!((after_first.as_slice()[0].ex_time() - 0.45).abs() < 1e-14);
         assert!((after_first.as_slice()[0].amount() - 2.5).abs() < 1e-14);
@@ -480,7 +509,7 @@ mod tests {
     #[test]
     fn escrowed_forward_matches_discounting_with_borrow_yield() {
         let r_curve = YieldCurve::from_zero_rates(&[(0.5, 0.04), (1.0, 0.05)]).unwrap();
-        let q_curve = YieldCurve::flat(0.015).unwrap();
+        let q_curve = YieldCurve::flat(Rate::new(0.015).unwrap());
         let divs = DividendSchedule::new(vec![CashDividend::new(0.5, 3.0).unwrap()]).unwrap();
         let mkt = MarketData {
             spot: Spot::new(100.0).unwrap(),
@@ -491,11 +520,12 @@ mod tests {
         };
 
         let t = TimeToMaturity::new(1.0).unwrap();
+        let t_half = TimeToMaturity::new(0.5).unwrap();
         let fwd = mkt.forward_price(t);
         // Forward from S=100 growing at (r-q) to t=0.5, dropping by 3.0, then growing to t=1.0:
-        let g_0_half = (r_curve.integral(0.5) - q_curve.integral(0.5)).exp();
-        let g_half_1 = ((r_curve.integral(1.0) - r_curve.integral(0.5))
-            - (q_curve.integral(1.0) - q_curve.integral(0.5)))
+        let g_0_half = (r_curve.integral(t_half) - q_curve.integral(t_half)).exp();
+        let g_half_1 = ((r_curve.integral(t) - r_curve.integral(t_half))
+            - (q_curve.integral(t) - q_curve.integral(t_half)))
         .exp();
         let expected_fwd = (100.0 * g_0_half - 3.0) * g_half_1;
         assert!((fwd - expected_fwd).abs() < 1e-12);

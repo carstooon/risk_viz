@@ -13,15 +13,19 @@ pub mod types;
 
 pub use analytic::{
     price_option, price_portfolio, price_portfolio_at_market, reference_issuer_portfolio,
-    reference_market,
+    reference_issuer_spec, reference_market,
 };
 pub use error::DomainError;
 pub use hedge::{
     HedgeSolution, VegaHedgeInstrument, apply_hedge, solve_delta_hedge, solve_delta_vega_hedge,
+    zero_pv_cash_offset,
 };
 pub use market::{CashDividend, DividendSchedule, MarketData, YieldCurve};
-pub use portfolio::{AnalyticKind, Greeks, PortfolioSoA, RiskMetric};
-pub use surface::{AxisSpec, RiskSurface, SurfaceAxes, evaluate_analytic_surface};
+pub use portfolio::{AnalyticKind, Greeks, OptionLeg, PortfolioSoA, RiskMetric};
+pub use surface::{
+    NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, evaluate_analytic_surface,
+};
 pub use types::{
-    DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeToMaturity, Volatility,
+    DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeAdvance, TimeToMaturity,
+    Volatility,
 };

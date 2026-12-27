@@ -7,8 +7,8 @@ use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
 use eframe::egui_wgpu;
 use glam::Vec3;
 use risk_core::{
-    AxisSpec, Greeks, MarketData, PortfolioSoA, RiskMetric, RiskSurface, SurfaceAxes,
-    TimeToMaturity, Volatility, evaluate_analytic_surface, price_portfolio_at_market,
+    Greeks, MarketData, NonNegativeAxis, PortfolioSoA, PositiveAxis, Rate, RiskMetric, RiskSurface,
+    SurfaceAxes, TimeAdvance, Volatility, evaluate_analytic_surface, price_portfolio_at_market,
     reference_market,
 };
 
@@ -25,9 +25,9 @@ enum AxisMode {
     SpotVsTime,
 }
 
-/// User-controlled scenario and display parameters (changes trigger re-evaluation/re-meshing).
+/// Scenario parameters whose changes require re-evaluating the `risk-core` surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ScenarioState {
+struct ComputeParams {
     metric: RiskMetric,
     axis_mode: AxisMode,
     spot_min: f64,
@@ -39,13 +39,9 @@ struct ScenarioState {
     time_max: f64,
     rate_shift_bps: f64,
     grid_steps: usize,
-    mesh_options: MeshOptions,
-    show_surface_grid: bool,
-    show_zero_contour: bool,
-    show_ref_grid: bool,
 }
 
-impl Default for ScenarioState {
+impl Default for ComputeParams {
     fn default() -> Self {
         Self {
             metric: RiskMetric::Vanna,
@@ -59,6 +55,22 @@ impl Default for ScenarioState {
             time_max: 0.90,
             rate_shift_bps: 0.0,
             grid_steps: 100,
+        }
+    }
+}
+
+/// Pure visual/rendering options (changes never re-run `risk-core` pricing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DisplayOptions {
+    mesh_options: MeshOptions,
+    show_surface_grid: bool,
+    show_zero_contour: bool,
+    show_ref_grid: bool,
+}
+
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
             mesh_options: MeshOptions::default(),
             show_surface_grid: true,
             show_zero_contour: true,
@@ -74,7 +86,8 @@ pub struct RiskVizApp {
     show_portfolio_manager: bool,
     portfolio: PortfolioSoA,
     start_greeks: Greeks,
-    state: ScenarioState,
+    compute: ComputeParams,
+    display: DisplayOptions,
     camera: OrbitCamera,
     surface: RiskSurface,
     mesh: Arc<SurfaceMesh>,
@@ -89,7 +102,8 @@ pub struct RiskVizApp {
 impl std::fmt::Debug for RiskVizApp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RiskVizApp")
-            .field("state", &self.state)
+            .field("compute", &self.compute)
+            .field("display", &self.display)
             .field("mesh_gen", &self.mesh_gen)
             .field("last_compute_ms", &self.last_compute_ms)
             .finish_non_exhaustive()
@@ -109,12 +123,13 @@ impl RiskVizApp {
             .build_portfolio(&base_market)
             .map_err(|e| e.to_string())?;
         let start_greeks = price_portfolio_at_market(&portfolio, &base_market);
-        let state = ScenarioState::default();
+        let compute = ComputeParams::default();
+        let display = DisplayOptions::default();
 
         let (surface, compute_ms) =
-            compute_surface(&portfolio, &base_market, state).map_err(|e| e.to_string())?;
+            compute_surface(&portfolio, &base_market, compute).map_err(|e| e.to_string())?;
         let mesh_t0 = Instant::now();
-        let mesh = Arc::new(build_surface_mesh(&surface, state.mesh_options));
+        let mesh = Arc::new(build_surface_mesh(&surface, display.mesh_options));
         let mesh_ms = mesh_t0.elapsed().as_secs_f64() * 1e3;
 
         Ok(Self {
@@ -123,7 +138,8 @@ impl RiskVizApp {
             show_portfolio_manager: false,
             portfolio,
             start_greeks,
-            state,
+            compute,
+            display,
             camera: OrbitCamera::default(),
             surface,
             mesh,
@@ -150,7 +166,7 @@ impl RiskVizApp {
     }
 
     fn recompute_surface(&mut self) {
-        match compute_surface(&self.portfolio, &self.base_market, self.state) {
+        match compute_surface(&self.portfolio, &self.base_market, self.compute) {
             Ok((surface, compute_ms)) => {
                 self.surface = surface;
                 self.last_compute_ms = compute_ms;
@@ -165,13 +181,14 @@ impl RiskVizApp {
 
     fn rebuild_mesh(&mut self) {
         let t0 = Instant::now();
-        self.mesh = Arc::new(build_surface_mesh(&self.surface, self.state.mesh_options));
+        self.mesh = Arc::new(build_surface_mesh(&self.surface, self.display.mesh_options));
         self.last_mesh_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.mesh_gen = self.mesh_gen.saturating_add(1);
     }
 
     fn draw_side_panel(&mut self, ui: &mut egui::Ui) {
-        let prev = self.state;
+        let prev_compute = self.compute;
+        let prev_mesh_options = self.display.mesh_options;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Risk Landscape");
@@ -202,21 +219,9 @@ impl RiskVizApp {
             self.draw_portfolio_panel_summary(ui);
         });
 
-        let core_changed = self.state.metric != prev.metric
-            || self.state.axis_mode != prev.axis_mode
-            || (self.state.spot_min - prev.spot_min).abs() > 1e-9
-            || (self.state.spot_max - prev.spot_max).abs() > 1e-9
-            || (self.state.vol_min_pct - prev.vol_min_pct).abs() > 1e-9
-            || (self.state.vol_max_pct - prev.vol_max_pct).abs() > 1e-9
-            || (self.state.fixed_vol_pct - prev.fixed_vol_pct).abs() > 1e-9
-            || (self.state.time_advance - prev.time_advance).abs() > 1e-9
-            || (self.state.time_max - prev.time_max).abs() > 1e-9
-            || (self.state.rate_shift_bps - prev.rate_shift_bps).abs() > 1e-9
-            || self.state.grid_steps != prev.grid_steps;
-
-        if core_changed {
+        if self.compute != prev_compute {
             self.recompute_surface();
-        } else if self.state.mesh_options != prev.mesh_options {
+        } else if self.display.mesh_options != prev_mesh_options {
             self.rebuild_mesh();
         }
     }
@@ -228,11 +233,11 @@ impl RiskVizApp {
             .spacing([6.0, 4.0])
             .show(ui, |ui| {
                 for (idx, &metric) in RiskMetric::ALL.iter().enumerate() {
-                    let selected = self.state.metric == metric;
+                    let selected = self.compute.metric == metric;
                     let btn = egui::Button::selectable(selected, metric.label())
                         .min_size(Vec2::new(115.0, 24.0));
                     if ui.add(btn).clicked() {
-                        self.state.metric = metric;
+                        self.compute.metric = metric;
                     }
                     if idx % 2 == 1 {
                         ui.end_row();
@@ -244,9 +249,13 @@ impl RiskVizApp {
     fn draw_scenario_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Scenario Axes").strong());
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.state.axis_mode, AxisMode::SpotVsVol, "Spot x Vol");
             ui.selectable_value(
-                &mut self.state.axis_mode,
+                &mut self.compute.axis_mode,
+                AxisMode::SpotVsVol,
+                "Spot x Vol",
+            );
+            ui.selectable_value(
+                &mut self.compute.axis_mode,
                 AxisMode::SpotVsTime,
                 "Spot x Time",
             );
@@ -254,33 +263,36 @@ impl RiskVizApp {
 
         ui.add_space(6.0);
         ui.add(
-            egui::Slider::new(&mut self.state.spot_min, 30.0..=(self.state.spot_max - 5.0))
-                .text("Spot Min")
-                .fixed_decimals(1),
+            egui::Slider::new(
+                &mut self.compute.spot_min,
+                30.0..=(self.compute.spot_max - 5.0),
+            )
+            .text("Spot Min")
+            .fixed_decimals(1),
         );
         ui.add(
             egui::Slider::new(
-                &mut self.state.spot_max,
-                (self.state.spot_min + 5.0)..=180.0,
+                &mut self.compute.spot_max,
+                (self.compute.spot_min + 5.0)..=180.0,
             )
             .text("Spot Max")
             .fixed_decimals(1),
         );
 
-        match self.state.axis_mode {
+        match self.compute.axis_mode {
             AxisMode::SpotVsVol => {
                 ui.add(
                     egui::Slider::new(
-                        &mut self.state.vol_min_pct,
-                        2.0..=(self.state.vol_max_pct - 2.0),
+                        &mut self.compute.vol_min_pct,
+                        2.0..=(self.compute.vol_max_pct - 2.0),
                     )
                     .text("Vol Min (%)")
                     .fixed_decimals(1),
                 );
                 ui.add(
                     egui::Slider::new(
-                        &mut self.state.vol_max_pct,
-                        (self.state.vol_min_pct + 2.0)..=100.0,
+                        &mut self.compute.vol_max_pct,
+                        (self.compute.vol_min_pct + 2.0)..=100.0,
                     )
                     .text("Vol Max (%)")
                     .fixed_decimals(1),
@@ -288,7 +300,7 @@ impl RiskVizApp {
 
                 ui.add_space(4.0);
                 ui.add(
-                    egui::Slider::new(&mut self.state.time_advance, 0.0..=0.95)
+                    egui::Slider::new(&mut self.compute.time_advance, 0.0..=0.95)
                         .text("Time dt (yr)")
                         .fixed_decimals(3),
                 );
@@ -301,19 +313,19 @@ impl RiskVizApp {
                         ("Post-Exp", 0.51),
                     ] {
                         if ui.small_button(label).clicked() {
-                            self.state.time_advance = dt;
+                            self.compute.time_advance = dt;
                         }
                     }
                 });
             }
             AxisMode::SpotVsTime => {
                 ui.add(
-                    egui::Slider::new(&mut self.state.fixed_vol_pct, 5.0..=80.0)
+                    egui::Slider::new(&mut self.compute.fixed_vol_pct, 5.0..=80.0)
                         .text("Flat Vol (%)")
                         .fixed_decimals(1),
                 );
                 ui.add(
-                    egui::Slider::new(&mut self.state.time_max, 0.05..=0.98)
+                    egui::Slider::new(&mut self.compute.time_max, 0.05..=0.98)
                         .text("Max dt (yr)")
                         .fixed_decimals(2),
                 );
@@ -322,7 +334,7 @@ impl RiskVizApp {
 
         ui.add_space(4.0);
         ui.add(
-            egui::Slider::new(&mut self.state.rate_shift_bps, -200.0..=200.0)
+            egui::Slider::new(&mut self.compute.rate_shift_bps, -200.0..=200.0)
                 .text("Rate Shift (bps)")
                 .fixed_decimals(0),
         );
@@ -330,7 +342,7 @@ impl RiskVizApp {
         ui.horizontal(|ui| {
             ui.label("Grid:");
             for &steps in &[50_usize, 80, 100, 150] {
-                ui.selectable_value(&mut self.state.grid_steps, steps, format!("{steps}"));
+                ui.selectable_value(&mut self.compute.grid_steps, steps, format!("{steps}"));
             }
         });
     }
@@ -338,18 +350,18 @@ impl RiskVizApp {
     fn draw_display_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("3D Display").strong());
         ui.add(
-            egui::Slider::new(&mut self.state.mesh_options.height_scale, 0.15..=1.40)
+            egui::Slider::new(&mut self.display.mesh_options.height_scale, 0.15..=1.40)
                 .text("Height Scale")
                 .fixed_decimals(2),
         );
-        ui.checkbox(&mut self.state.show_surface_grid, "Surface Grid Overlay");
+        ui.checkbox(&mut self.display.show_surface_grid, "Surface Grid Overlay");
         ui.checkbox(
-            &mut self.state.show_zero_contour,
+            &mut self.display.show_zero_contour,
             "Highlight Zero Contour (= 0)",
         );
-        ui.checkbox(&mut self.state.show_ref_grid, "Reference Plane & Axes");
+        ui.checkbox(&mut self.display.show_ref_grid, "Reference Plane & Axes");
         ui.checkbox(
-            &mut self.state.mesh_options.clamp_outliers,
+            &mut self.display.mesh_options.clamp_outliers,
             "Clamp Extreme Spikes (98.5%)",
         );
 
@@ -359,7 +371,8 @@ impl RiskVizApp {
                 self.camera.reset();
             }
             if ui.button("Reset Scenario").clicked() {
-                self.state = ScenarioState::default();
+                self.compute = ComputeParams::default();
+                self.display = DisplayOptions::default();
             }
         });
     }
@@ -435,12 +448,12 @@ impl RiskVizApp {
             view_proj: vp.to_cols_array_2d(),
             eye_pos: [eye.x, eye.y, eye.z, 1.0],
             display_params: [
-                if self.state.show_surface_grid {
+                if self.display.show_surface_grid {
                     0.26
                 } else {
                     0.0
                 },
-                if self.state.show_zero_contour {
+                if self.display.show_zero_contour {
                     1.0
                 } else {
                     0.0
@@ -454,21 +467,21 @@ impl RiskVizApp {
             uniform,
             mesh_gen: self.mesh_gen,
             mesh: Arc::clone(&self.mesh),
-            grid_height_scale: self.state.mesh_options.height_scale,
-            show_ref_grid: self.state.show_ref_grid,
+            grid_height_scale: self.display.mesh_options.height_scale,
+            show_ref_grid: self.display.show_ref_grid,
         };
 
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-        if self.state.show_ref_grid {
+        if self.display.show_ref_grid {
             draw_3d_axis_labels(
                 ui,
                 rect,
                 &self.camera,
                 &self.surface,
-                self.state.axis_mode,
-                self.state.mesh_options.height_scale,
+                self.compute.axis_mode,
+                self.display.mesh_options.height_scale,
                 self.mesh.display_scale_abs,
             );
         }
@@ -478,7 +491,8 @@ impl RiskVizApp {
             &self.camera,
             &self.surface,
             &self.base_market,
-            self.state,
+            self.compute.axis_mode,
+            self.display.mesh_options.height_scale,
             self.mesh.display_scale_abs,
         );
         draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale_abs);
@@ -528,35 +542,34 @@ impl eframe::App for RiskVizApp {
 fn compute_surface(
     portfolio: &PortfolioSoA,
     base_market: &MarketData,
-    state: ScenarioState,
+    params: ComputeParams,
 ) -> Result<(RiskSurface, f64), risk_core::DomainError> {
     let mut market = base_market.clone();
-    if state.rate_shift_bps.abs() > 1e-9 {
-        market.discount_curve = market
-            .discount_curve
-            .parallel_shift(state.rate_shift_bps * 1e-4)?;
+    if params.rate_shift_bps.abs() > 1e-9 {
+        let shift = Rate::new(params.rate_shift_bps * 1e-4)?;
+        market.discount_curve = market.discount_curve.parallel_shift(shift)?;
     }
 
-    let spot = AxisSpec::positive(state.spot_min, state.spot_max, state.grid_steps)?;
-    let axes = match state.axis_mode {
+    let spot = PositiveAxis::new(params.spot_min, params.spot_max, params.grid_steps)?;
+    let axes = match params.axis_mode {
         AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
             spot,
-            vol: AxisSpec::positive(
-                state.vol_min_pct * 0.01,
-                state.vol_max_pct * 0.01,
-                state.grid_steps,
+            vol: PositiveAxis::new(
+                params.vol_min_pct * 0.01,
+                params.vol_max_pct * 0.01,
+                params.grid_steps,
             )?,
-            time_advance: TimeToMaturity::new(state.time_advance)?,
+            time_advance: TimeAdvance::new(params.time_advance)?,
         },
         AxisMode::SpotVsTime => SurfaceAxes::SpotVsTime {
             spot,
-            time_advance: AxisSpec::non_negative(0.0, state.time_max, state.grid_steps)?,
-            vol: Volatility::new(state.fixed_vol_pct * 0.01)?,
+            time_advance: NonNegativeAxis::new(0.0, params.time_max, params.grid_steps)?,
+            vol: Volatility::new(params.fixed_vol_pct * 0.01)?,
         },
     };
 
     let t0 = Instant::now();
-    let surface = evaluate_analytic_surface(portfolio, &market, &axes, state.metric);
+    let surface = evaluate_analytic_surface(portfolio, &market, &axes, params.metric);
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok((surface, elapsed_ms))
 }
@@ -766,14 +779,16 @@ fn draw_3d_axis_labels(
 }
 
 /// Projects a clear marker onto the 3D surface at the portfolio's reference starting point
-/// `(S0 = 100, Vol = 20%)` or `(S0 = 100, t = 0)` whenever it lies inside the current grid.
+/// `(S0, Vol0)` or `(S0, t=0)` whenever it lies inside the current grid.
+#[allow(clippy::too_many_arguments)]
 fn draw_start_point_marker(
     ui: &egui::Ui,
     rect: Rect,
     camera: &OrbitCamera,
     surface: &RiskSurface,
     base_market: &MarketData,
-    state: ScenarioState,
+    axis_mode: AxisMode,
+    height_scale: f32,
     scale_abs: f32,
 ) {
     let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
@@ -782,9 +797,12 @@ fn draw_start_point_marker(
     let z_max = surface.y_axis.last().copied().unwrap_or(1.0);
 
     let ref_x = base_market.spot.value() as f32;
-    let (ref_z, tag) = match state.axis_mode {
-        AxisMode::SpotVsVol => (base_market.flat_vol.value() as f32, "Start (100, 20%)"),
-        AxisMode::SpotVsTime => (0.0_f32, "Start (100, t=0)"),
+    let (ref_z, tag) = match axis_mode {
+        AxisMode::SpotVsVol => {
+            let v = base_market.flat_vol.value() as f32;
+            (v, format!("Start ({ref_x:.0}, {:.0}%)", v * 100.0))
+        }
+        AxisMode::SpotVsTime => (0.0_f32, format!("Start ({ref_x:.0}, t=0)")),
     };
 
     if ref_x < x_min || ref_x > x_max || ref_z < z_min || ref_z > z_max {
@@ -796,11 +814,7 @@ fn draw_start_point_marker(
     let raw_val = sample_surface(surface, fx, fz);
     let signed_norm = (raw_val / scale_abs.max(1e-12)).clamp(-1.0, 1.0);
 
-    let world = Vec3::new(
-        -1.0 + 2.0 * fx,
-        signed_norm * state.mesh_options.height_scale,
-        -1.0 + 2.0 * fz,
-    );
+    let world = Vec3::new(-1.0 + 2.0 * fx, signed_norm * height_scale, -1.0 + 2.0 * fz);
 
     if let Some(p) = camera.project_to_screen(world, rect) {
         let painter = ui.painter().with_clip_rect(rect);
@@ -885,14 +899,11 @@ impl RiskVizApp {
             if ui.button(label).clicked() {
                 self.show_portfolio_manager = !self.show_portfolio_manager;
             }
-            if !self.portfolio_manager.is_reference()
-                && ui.button("Reset Ref").clicked()
-                && self
-                    .portfolio_manager
-                    .reset_to_reference(&self.base_market)
-                    .is_ok()
-            {
-                self.rebuild_portfolio_and_surface();
+            if !self.portfolio_manager.is_reference() && ui.button("Reset Ref").clicked() {
+                match self.portfolio_manager.reset_to_reference(&self.base_market) {
+                    Ok(()) => self.rebuild_portfolio_and_surface(),
+                    Err(err) => self.last_error = Some(err.to_string()),
+                }
             }
         });
     }

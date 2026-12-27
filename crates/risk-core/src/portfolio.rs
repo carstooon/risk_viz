@@ -175,6 +175,41 @@ impl AnalyticKind {
     }
 }
 
+/// Validated option leg specification (used for portfolio construction and reference presets).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OptionLeg {
+    pub kind: AnalyticKind,
+    pub strike: Strike,
+    pub maturity: TimeToMaturity,
+    pub quantity: f64,
+}
+
+impl OptionLeg {
+    /// Creates a validated option leg.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::NotFinite`] if `quantity` is non-finite.
+    pub fn new(
+        kind: AnalyticKind,
+        strike: Strike,
+        maturity: TimeToMaturity,
+        quantity: f64,
+    ) -> Result<Self, DomainError> {
+        if !quantity.is_finite() {
+            return Err(DomainError::NotFinite {
+                name: "quantity",
+                value: quantity,
+            });
+        }
+        Ok(Self {
+            kind,
+            strike,
+            maturity,
+            quantity,
+        })
+    }
+}
+
 /// Structure-of-Arrays (`SoA`) single-underlying option portfolio for cache-friendly evaluation.
 ///
 /// All numeric invariants (positive strikes, non-negative maturities, finite quantities) are
@@ -203,6 +238,14 @@ impl PortfolioSoA {
             underlying_shares: 0.0,
             cash: 0.0,
         }
+    }
+
+    /// Adds a pre-validated [`OptionLeg`] without re-validation.
+    pub fn push_leg(&mut self, leg: OptionLeg) {
+        self.kinds.push(leg.kind);
+        self.strikes.push(leg.strike.value());
+        self.maturities.push(leg.maturity.years());
+        self.quantities.push(leg.quantity);
     }
 
     /// Adds a validated option leg (`quantity > 0` long, `quantity < 0` short).

@@ -4,9 +4,9 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use risk_core::{
-    AnalyticKind, AxisSpec, PortfolioSoA, RiskMetric, Strike, SurfaceAxes, TimeToMaturity,
-    evaluate_analytic_surface, price_portfolio_at_market, reference_issuer_portfolio,
-    reference_market,
+    AnalyticKind, NonNegativeAxis, PortfolioSoA, PositiveAxis, RiskMetric, Strike, SurfaceAxes,
+    TimeAdvance, TimeToMaturity, evaluate_analytic_surface, price_portfolio_at_market,
+    reference_issuer_portfolio, reference_market,
 };
 
 fn build_50_leg_portfolio() -> PortfolioSoA {
@@ -37,9 +37,9 @@ fn bench_analytic_evaluation(c: &mut Criterion) {
     });
 
     let spot_vs_vol = SurfaceAxes::SpotVsVol {
-        spot: AxisSpec::positive(60.0, 140.0, 100).unwrap(),
-        vol: AxisSpec::positive(0.08, 0.50, 100).unwrap(),
-        time_advance: TimeToMaturity::ZERO,
+        spot: PositiveAxis::new(60.0, 140.0, 100).unwrap(),
+        vol: PositiveAxis::new(0.08, 0.50, 100).unwrap(),
+        time_advance: TimeAdvance::ZERO,
     };
 
     c.bench_function("surface_100x100_reference_portfolio", |b| {
@@ -65,8 +65,8 @@ fn bench_analytic_evaluation(c: &mut Criterion) {
     });
 
     let spot_vs_time = SurfaceAxes::SpotVsTime {
-        spot: AxisSpec::positive(60.0, 140.0, 100).unwrap(),
-        time_advance: AxisSpec::non_negative(0.0, 0.95, 100).unwrap(),
+        spot: PositiveAxis::new(60.0, 140.0, 100).unwrap(),
+        time_advance: NonNegativeAxis::new(0.0, 0.95, 100).unwrap(),
         vol: market.flat_vol,
     };
 

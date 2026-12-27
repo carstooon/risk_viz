@@ -5,11 +5,35 @@
 
 use crate::{
     DomainError,
+    hedge::{VegaHedgeInstrument, apply_hedge, solve_delta_vega_hedge},
     market::{CashDividend, DividendSchedule, MarketData, YieldCurve},
     math::{norm_cdf, norm_pdf},
-    portfolio::{AnalyticKind, Greeks, PortfolioSoA},
-    types::{Spot, Strike, TimeToMaturity, Volatility},
+    portfolio::{AnalyticKind, Greeks, OptionLeg, PortfolioSoA},
+    types::{Rate, Spot, Strike, TimeAdvance, TimeToMaturity, Volatility},
 };
+
+/// Borrowed zero-allocation market view passed into inner pricing kernels.
+#[derive(Clone, Copy)]
+pub(crate) struct MarketSlice<'a> {
+    pub(crate) spot: f64,
+    pub(crate) vol: f64,
+    pub(crate) discount_curve: &'a YieldCurve,
+    pub(crate) borrow_curve: &'a YieldCurve,
+    pub(crate) dividends: &'a DividendSchedule,
+}
+
+impl<'a> MarketSlice<'a> {
+    #[inline]
+    fn from_market(market: &'a MarketData) -> Self {
+        Self {
+            spot: market.spot.value(),
+            vol: market.flat_vol.value(),
+            discount_curve: &market.discount_curve,
+            borrow_curve: &market.borrow_curve,
+            dividends: &market.dividends,
+        }
+    }
+}
 
 /// Prices a single analytical option leg under Black-Scholes with time-dependent curves and
 /// escrowed discrete cash dividends.
@@ -29,11 +53,7 @@ pub fn price_option(
         kind,
         strike.value(),
         maturity.years(),
-        market.spot.value(),
-        market.flat_vol.value(),
-        &market.discount_curve,
-        &market.borrow_curve,
-        &market.dividends,
+        MarketSlice::from_market(market),
     )
 }
 
@@ -45,72 +65,33 @@ pub fn price_option(
 pub fn price_portfolio(
     portfolio: &PortfolioSoA,
     market: &MarketData,
-    time_advance: TimeToMaturity,
+    time_advance: TimeAdvance,
 ) -> Greeks {
-    let shift = time_advance.years();
-    if shift == 0.0 {
+    if time_advance.is_zero() {
         return price_portfolio_at_market(portfolio, market);
     }
 
     let shifted_market = market.advance_time(time_advance);
-    let spot = shifted_market.spot.value();
-    let vol = shifted_market.flat_vol.value();
-
-    let mut total = Greeks {
-        pv: portfolio.cash() + portfolio.underlying_shares() * spot,
-        delta: portfolio.underlying_shares(),
-        ..Greeks::ZERO
-    };
-
-    let kinds = portfolio.kinds();
-    let strikes = portfolio.strikes();
-    let maturities = portfolio.maturities();
-    let quantities = portfolio.quantities();
-
-    for i in 0..kinds.len() {
-        let rem_t = (maturities[i] - shift).max(0.0);
-        let g = price_option_raw(
-            kinds[i],
-            strikes[i],
-            rem_t,
-            spot,
-            vol,
-            &shifted_market.discount_curve,
-            &shifted_market.borrow_curve,
-            &shifted_market.dividends,
-        );
-        total += g.scale(quantities[i]);
-    }
-
-    total
+    price_portfolio_slices(
+        portfolio,
+        MarketSlice::from_market(&shifted_market),
+        time_advance.years(),
+    )
 }
 
 /// Hot-path evaluator for a `PortfolioSoA` at `time_advance == 0` (zero heap allocations).
 pub fn price_portfolio_at_market(portfolio: &PortfolioSoA, market: &MarketData) -> Greeks {
-    price_portfolio_slices(
-        portfolio,
-        market.spot.value(),
-        market.flat_vol.value(),
-        &market.discount_curve,
-        &market.borrow_curve,
-        &market.dividends,
-        0.0,
-    )
+    price_portfolio_slices(portfolio, MarketSlice::from_market(market), 0.0)
 }
 
-/// Zero-allocation inner kernel operating directly on `SoA` slices and pre-shifted market curves.
-#[allow(clippy::too_many_arguments)]
+/// Zero-allocation inner kernel operating directly on `SoA` slices and a borrowed market slice.
 pub(crate) fn price_portfolio_slices(
     portfolio: &PortfolioSoA,
-    spot: f64,
-    vol: f64,
-    discount_curve: &YieldCurve,
-    borrow_curve: &YieldCurve,
-    dividends: &DividendSchedule,
+    market: MarketSlice<'_>,
     time_shift: f64,
 ) -> Greeks {
     let mut total = Greeks {
-        pv: portfolio.cash() + portfolio.underlying_shares() * spot,
+        pv: portfolio.cash() + portfolio.underlying_shares() * market.spot,
         delta: portfolio.underlying_shares(),
         ..Greeks::ZERO
     };
@@ -122,16 +103,7 @@ pub(crate) fn price_portfolio_slices(
 
     for i in 0..kinds.len() {
         let rem_t = (maturities[i] - time_shift).max(0.0);
-        let g = price_option_raw(
-            kinds[i],
-            strikes[i],
-            rem_t,
-            spot,
-            vol,
-            discount_curve,
-            borrow_curve,
-            dividends,
-        );
+        let g = price_option_raw(kinds[i], strikes[i], rem_t, market);
         total += g.scale(quantities[i]);
     }
 
@@ -160,39 +132,27 @@ struct BsState {
 }
 
 /// Core Black-Scholes engine on already-validated primitives (`K > 0`, `T >= 0`, `S > 0`, `vol > 0`).
-#[allow(clippy::too_many_arguments)]
-fn price_option_raw(
-    kind: AnalyticKind,
-    k: f64,
-    tau: f64,
-    spot: f64,
-    sigma: f64,
-    discount_curve: &YieldCurve,
-    borrow_curve: &YieldCurve,
-    dividends: &DividendSchedule,
-) -> Greeks {
+fn price_option_raw(kind: AnalyticKind, k: f64, tau: f64, market: MarketSlice<'_>) -> Greeks {
+    let spot = market.spot;
+    let sigma = market.vol;
+
     if tau <= 0.0 {
         return expiry_payoff(kind, spot, k);
     }
 
-    let r_int = discount_curve.integral(tau);
-    let q_int = borrow_curve.integral(tau);
+    let r_int = market.discount_curve.integral_raw(tau);
+    let q_int = market.borrow_curve.integral_raw(tau);
     let p_r = (-r_int).exp();
     let p_q = (-q_int).exp();
 
-    let r0 = discount_curve.forward_rate(0.0);
-    let q0 = borrow_curve.forward_rate(0.0);
+    let r0 = market.discount_curve.forward_rate_raw(0.0);
+    let q0 = market.borrow_curve.forward_rate_raw(0.0);
 
     // Escrowed discrete cash-dividend adjustment consistent with (r - q) drift.
-    let div_adj: f64 = dividends
-        .as_slice()
-        .iter()
-        .take_while(|d| d.ex_time() <= tau)
-        .map(|d| {
-            let t = d.ex_time();
-            d.amount() * (-(discount_curve.integral(t) - borrow_curve.integral(t))).exp()
-        })
-        .sum();
+    let div_adj =
+        market
+            .dividends
+            .escrowed_adjustment_raw(tau, market.discount_curve, market.borrow_curve);
 
     let s_eff = spot - div_adj;
     if s_eff <= 0.0 {
@@ -361,13 +321,43 @@ pub fn reference_market() -> Result<MarketData, DomainError> {
             (1.0, 0.035),
             (2.0, 0.038),
         ])?,
-        borrow_curve: YieldCurve::flat(0.005)?,
+        borrow_curve: YieldCurve::flat(Rate::new(0.005)?),
         dividends: DividendSchedule::new(vec![
             CashDividend::new(0.25, 2.0)?,
             CashDividend::new(0.75, 2.0)?,
         ])?,
         flat_vol: Volatility::new(0.20)?,
     })
+}
+
+/// Canonical unhedged legs and Vega hedge instrument for the stylized issuer reference portfolio.
+///
+/// Exposed as the single source of truth so both [`reference_issuer_portfolio`] and UI portfolio
+/// managers stay in sync across milestones.
+///
+/// # Errors
+/// Returns [`DomainError`] only if internal constants fail validation (never happens).
+pub fn reference_issuer_spec() -> Result<(Vec<OptionLeg>, VegaHedgeInstrument), DomainError> {
+    let legs = vec![
+        OptionLeg::new(
+            AnalyticKind::VanillaPut,
+            Strike::new(90.0)?,
+            TimeToMaturity::new(1.0)?,
+            -10.0,
+        )?,
+        OptionLeg::new(
+            AnalyticKind::DigitalPut,
+            Strike::new(95.0)?,
+            TimeToMaturity::new(0.5)?,
+            -50.0,
+        )?,
+    ];
+    let vega_hedge = VegaHedgeInstrument::new(
+        AnalyticKind::VanillaCall,
+        Strike::new(105.0)?,
+        TimeToMaturity::new(1.0)?,
+    );
+    Ok((legs, vega_hedge))
 }
 
 /// Constructs the stylized issuer reference portfolio at `market` (Spot 100), initially
@@ -381,29 +371,14 @@ pub fn reference_market() -> Result<MarketData, DomainError> {
 /// # Errors
 /// Returns [`DomainError`] if any parameter is invalid.
 pub fn reference_issuer_portfolio(market: &MarketData) -> Result<PortfolioSoA, DomainError> {
-    let mut base = PortfolioSoA::with_capacity(4);
+    let (legs, vega_hedge) = reference_issuer_spec()?;
+    let mut base = PortfolioSoA::with_capacity(legs.len() + 2);
+    for leg in legs {
+        base.push_leg(leg);
+    }
 
-    // Core structured-product issuer liabilities
-    base.add_option(
-        AnalyticKind::VanillaPut,
-        Strike::new(90.0)?,
-        TimeToMaturity::new(1.0)?,
-        -10.0,
-    )?;
-    base.add_option(
-        AnalyticKind::DigitalPut,
-        Strike::new(95.0)?,
-        TimeToMaturity::new(0.5)?,
-        -50.0,
-    )?;
-
-    let vega_hedge = crate::hedge::VegaHedgeInstrument::new(
-        AnalyticKind::VanillaCall,
-        Strike::new(105.0)?,
-        TimeToMaturity::new(1.0)?,
-    );
-    let solution = crate::hedge::solve_delta_vega_hedge(&base, vega_hedge, market)?;
-    crate::hedge::apply_hedge(&base, Some(vega_hedge), solution, true)
+    let solution = solve_delta_vega_hedge(&base, vega_hedge, market)?;
+    apply_hedge(&base, Some(vega_hedge), solution, true)
 }
 
 #[cfg(test)]
@@ -506,8 +481,8 @@ mod tests {
                 // Calendar-time forward bump (Theta, Charm) using actual advance_time(dt)
                 // We use two forward points (dt, 2*dt) with O(dt^2) one-sided stencil so we never
                 // need negative time on the yield curve: f'(0) = (-3 f(0) + 4 f(dt) - f(2dt)) / (2dt)
-                let dt1 = TimeToMaturity::new(dt).unwrap();
-                let dt2 = TimeToMaturity::new(2.0 * dt).unwrap();
+                let dt1 = TimeAdvance::new(dt).unwrap();
+                let dt2 = TimeAdvance::new(2.0 * dt).unwrap();
                 let g_t1 = price_option(kind, k, t.advance(dt1), &mkt.advance_time(dt1));
                 let g_t2 = price_option(kind, k, t.advance(dt2), &mkt.advance_time(dt2));
 
@@ -539,18 +514,9 @@ mod tests {
     #[test]
     fn boundary_limits_and_degree_one_homogeneity() {
         // Degree-1 homogeneity of vanilla options (zero discrete dividends): V(a*S, a*K) == a * V(S, K)
-        let m1 = MarketData::flat(
-            Spot::new(100.0).unwrap(),
-            0.03,
-            Volatility::new(0.25).unwrap(),
-        )
-        .unwrap();
-        let m2 = MarketData::flat(
-            Spot::new(250.0).unwrap(),
-            0.03,
-            Volatility::new(0.25).unwrap(),
-        )
-        .unwrap();
+        let r = Rate::new(0.03).unwrap();
+        let m1 = MarketData::flat(Spot::new(100.0).unwrap(), r, Volatility::new(0.25).unwrap());
+        let m2 = MarketData::flat(Spot::new(250.0).unwrap(), r, Volatility::new(0.25).unwrap());
         let t = TimeToMaturity::new(0.8).unwrap();
         let c1 = price_option(
             AnalyticKind::VanillaCall,

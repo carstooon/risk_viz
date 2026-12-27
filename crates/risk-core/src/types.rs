@@ -90,6 +90,13 @@ impl Strike {
     }
 }
 
+impl From<Spot> for Strike {
+    #[inline]
+    fn from(spot: Spot) -> Self {
+        Self(spot.0)
+    }
+}
+
 /// Annualized volatility (`> 0.0`, e.g., `0.20` for 20%).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Volatility(f64);
@@ -139,8 +146,43 @@ impl TimeToMaturity {
     /// Advances valuation time by `dt`, saturating at zero (expired).
     #[inline]
     #[must_use]
-    pub fn advance(self, dt: Self) -> Self {
+    pub fn advance(self, dt: TimeAdvance) -> Self {
         Self((self.0 - dt.0).max(0.0))
+    }
+}
+
+/// Calendar valuation-time shift `dt >= 0` in year fractions (`t_0 -> t_0 + dt`).
+///
+/// Kept distinct from [`TimeToMaturity`] so remaining option tenors and scenario time advances
+/// cannot be accidentally swapped at call sites.
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+pub struct TimeAdvance(f64);
+
+impl TimeAdvance {
+    pub const ZERO: Self = Self(0.0);
+
+    /// Creates a validated non-negative valuation-time advance in years.
+    ///
+    /// # Errors
+    /// Returns an error if `years` is non-finite or `< 0.0`.
+    pub fn new(years: f64) -> Result<Self, DomainError> {
+        NonNegativeF64::new(years, "time_advance").map(|v| Self(v.value()))
+    }
+
+    /// Internal infallible constructor from an already-validated non-negative finite value.
+    #[inline]
+    pub(crate) const fn from_non_negative_raw(years: f64) -> Self {
+        Self(years)
+    }
+
+    #[inline]
+    pub const fn years(self) -> f64 {
+        self.0
+    }
+
+    #[inline]
+    pub fn is_zero(self) -> bool {
+        self.0 == 0.0
     }
 }
 
@@ -192,6 +234,12 @@ impl Rate {
             });
         }
         Ok(Self(value))
+    }
+
+    /// Internal infallible constructor from a known-finite rate.
+    #[inline]
+    pub(crate) const fn from_finite_raw(value: f64) -> Self {
+        Self(value)
     }
 
     #[inline]

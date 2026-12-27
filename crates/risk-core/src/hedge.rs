@@ -34,16 +34,23 @@ impl VegaHedgeInstrument {
     }
 
     /// Creates an ATM (`K = S_0`) Vanilla Call hedge instrument with the given maturity.
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] only if `market.spot` cannot form a valid [`Strike`] (never happens).
-    pub fn atm_call(market: &MarketData, maturity: TimeToMaturity) -> Result<Self, DomainError> {
-        Ok(Self {
+    #[must_use]
+    pub fn atm_call(market: &MarketData, maturity: TimeToMaturity) -> Self {
+        Self {
             kind: AnalyticKind::VanillaCall,
-            strike: Strike::new(market.spot.value())?,
+            strike: Strike::from(market.spot),
             maturity,
-        })
+        }
     }
+}
+
+/// Computes the static cash offset required so `portfolio` has `PV == 0` at `market` (`PnL` view).
+///
+/// Returns `0.0` when initial PV is already within numerical noise (`<= 1e-12`).
+#[must_use]
+pub fn zero_pv_cash_offset(portfolio: &PortfolioSoA, market: &MarketData) -> f64 {
+    let pv = price_portfolio_at_market(portfolio, market).pv;
+    if pv.abs() > 1e-12 { -pv } else { 0.0 }
 }
 
 /// Result of a Delta or Delta/Vega hedge calculation at a reference market state.
@@ -202,7 +209,7 @@ mod tests {
         )
         .unwrap();
 
-        let inst = VegaHedgeInstrument::atm_call(&mkt, TimeToMaturity::new(1.0).unwrap()).unwrap();
+        let inst = VegaHedgeInstrument::atm_call(&mkt, TimeToMaturity::new(1.0).unwrap());
         let sol = solve_delta_vega_hedge(&base, inst, &mkt).unwrap();
         let hedged = apply_hedge(&base, Some(inst), sol, true).unwrap();
         let g = price_portfolio_at_market(&hedged, &mkt);
@@ -228,7 +235,7 @@ mod tests {
         )
         .unwrap();
 
-        let expired = VegaHedgeInstrument::atm_call(&mkt, TimeToMaturity::ZERO).unwrap();
+        let expired = VegaHedgeInstrument::atm_call(&mkt, TimeToMaturity::ZERO);
         let err = solve_delta_vega_hedge(&base, expired, &mkt).unwrap_err();
         assert!(matches!(err, DomainError::HedgeFailure { .. }));
     }

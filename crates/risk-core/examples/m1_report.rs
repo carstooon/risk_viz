@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use risk_core::{
-    AxisSpec, DomainError, RiskMetric, Spot, SurfaceAxes, TimeToMaturity,
+    DomainError, PositiveAxis, RiskMetric, Spot, SurfaceAxes, TimeAdvance,
     evaluate_analytic_surface, price_portfolio, price_portfolio_at_market,
     reference_issuer_portfolio, reference_market,
 };
@@ -60,7 +60,7 @@ fn main() -> Result<(), DomainError> {
     let mut m_pin = market.clone();
     m_pin.spot = Spot::new(96.0)?;
     for dt in [0.0, 0.24, 0.26, 0.40, 0.48, 0.495, 0.51] {
-        let g = price_portfolio(&portfolio, &m_pin, TimeToMaturity::new(dt)?);
+        let g = price_portfolio(&portfolio, &m_pin, TimeAdvance::new(dt)?);
         println!(
             "{dt:6.3} | {:+9.3} | {:+8.4} | {:+9.5} | {:+9.4} | {:+9.4} | {:+9.3}",
             g.pv, g.delta, g.gamma, g.vanna, g.charm, g.theta
@@ -69,9 +69,9 @@ fn main() -> Result<(), DomainError> {
 
     println!("\n--- 100x100 RiskSurface Evaluation Summary ---");
     let spot_vs_vol = SurfaceAxes::SpotVsVol {
-        spot: AxisSpec::positive(70.0, 130.0, 100)?,
-        vol: AxisSpec::positive(0.08, 0.45, 100)?,
-        time_advance: TimeToMaturity::ZERO,
+        spot: PositiveAxis::new(70.0, 130.0, 100)?,
+        vol: PositiveAxis::new(0.08, 0.45, 100)?,
+        time_advance: TimeAdvance::ZERO,
     };
     for metric in [
         RiskMetric::Pv,
