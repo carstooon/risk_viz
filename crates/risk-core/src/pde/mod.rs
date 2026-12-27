@@ -1,6 +1,7 @@
 //! Public 1D finite-difference PDE pricing, Greeks, parallel `RiskSurface` evaluation,
 //! and canonical exotic issuer portfolio presets for Milestone 3 (M3).
 
+pub mod config;
 pub mod grid;
 pub mod solver;
 #[cfg(test)]
@@ -22,9 +23,10 @@ use crate::{
     types::{BarrierLevel, NonNegativeF64, PositiveF64, Strike, TimeAdvance, TimeToMaturity},
 };
 
-pub use solver::{DividendPolicy, PdeConfig, PdeWorkspace};
+pub use config::{DividendPolicy, PdeConfig, PdeWorkspace};
+use config::{PdeMarket, PdeSnapshotSet};
 use solver::{
-    PdeMarket, PdeSnapshotSet, accumulate_instrument_vol_sweep_frozen, effective_vol_bump,
+    VolSweepSpec, VolSweepTarget, accumulate_instrument_vol_sweep_frozen, effective_vol_bump,
     solve_instrument_into, solve_instrument_snapshots, solve_instrument_vol_bumps,
 };
 
@@ -274,10 +276,12 @@ fn eval_pde_spot_vs_vol(
     } else {
         1.0
     };
-    let values = if need_vol_fd && dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
+    let values = if !need_vol_fd {
+        eval_spot_vs_vol_base_frozen(&ctx)?
+    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
         eval_spot_vs_vol_padded(&ctx, vol_axis, dv_axis)?
     } else {
-        eval_spot_vs_vol_direct(&ctx, need_vol_fd)?
+        eval_spot_vs_vol_direct(&ctx, true)?
     };
     Ok(build_surface(
         metric,
@@ -313,6 +317,12 @@ fn eval_spot_vs_vol_padded(
     // Evaluate each live instrument across all ext_vols on a single frozen spatial/time grid
     // sized at max_vol, eliminating moving-grid discretization noise in Vega/Vanna/Volga.
     // Expired / CashAtExpiry / RcBondOnly have identically zero vol sensitivity and are skipped.
+    let sweep_spec = VolSweepSpec {
+        base_market: base_mkt,
+        vols: &ext_vols,
+        query_spots: ctx.spots,
+        config: ctx.config,
+    };
     let total_cells = n_ext * nx;
     let inst_sweeps = ctx
         .advanced
@@ -326,17 +336,11 @@ fn eval_spot_vs_vol_padded(
         .map_init(PdeWorkspace::new, |ws, (inst, qty)| {
             let mut pv_grid = vec![0.0; total_cells];
             let mut delta_grid = vec![0.0; total_cells];
-            accumulate_instrument_vol_sweep_frozen(
-                inst,
-                base_mkt,
-                &ext_vols,
-                ctx.spots,
-                ctx.config,
-                qty,
-                ws,
-                &mut pv_grid,
-                &mut delta_grid,
-            )?;
+            let mut target = VolSweepTarget::PvAndDelta {
+                pv_grid: &mut pv_grid,
+                delta_grid: &mut delta_grid,
+            };
+            accumulate_instrument_vol_sweep_frozen(inst, sweep_spec, qty, ws, &mut target)?;
             Ok((pv_grid, delta_grid))
         })
         .collect::<Result<Vec<_>, DomainError>>()?;
@@ -374,6 +378,98 @@ fn eval_spot_vs_vol_padded(
         }
     }
     Ok(values)
+}
+
+/// Evaluates base metrics (`Pv`, `Delta`, `Gamma`, `Charm`, `Theta`) across all `vols` using
+/// a single frozen spatial/time grid per live instrument (avoiding `N_y - 1` grid rebuilds).
+fn eval_spot_vs_vol_base_frozen(ctx: &SpotVsVolContext<'_>) -> Result<Vec<f32>, DomainError> {
+    let nx = ctx.spots.len();
+    let ny = ctx.vols.len();
+    let total_cells = nx * ny;
+    let max_vol = ctx.vols.iter().copied().fold(0.0_f64, f64::max);
+    let base_mkt = PdeMarket {
+        vol: max_vol,
+        discount_curve: &ctx.shifted_market.discount_curve,
+        borrow_curve: &ctx.shifted_market.borrow_curve,
+        dividends: ctx.shifted_market.dividends.as_slice(),
+        dividend_policy: ctx.config.dividend_policy(),
+    };
+    let sweep_spec = VolSweepSpec {
+        base_market: base_mkt,
+        vols: ctx.vols,
+        query_spots: ctx.spots,
+        config: ctx.config,
+    };
+
+    let inst_grids = ctx
+        .advanced
+        .par_iter()
+        .map_init(PdeWorkspace::new, |ws, (adv, qty, orig)| {
+            let mut out_grid = vec![0.0; total_cells];
+            match adv {
+                AdvancedInstrument::Live(inst) => {
+                    let mut target = VolSweepTarget::SingleMetric {
+                        metric: ctx.metric,
+                        out_grid: &mut out_grid,
+                    };
+                    accumulate_instrument_vol_sweep_frozen(
+                        inst,
+                        sweep_spec,
+                        *qty,
+                        ws,
+                        &mut target,
+                    )?;
+                }
+                AdvancedInstrument::Expired => {
+                    if ctx.metric == RiskMetric::Pv {
+                        for iy in 0..ny {
+                            let row = iy * nx;
+                            for (ix, &s) in ctx.spots.iter().enumerate() {
+                                out_grid[row + ix] += qty * orig.expiry_payoff(s);
+                            }
+                        }
+                    }
+                }
+                AdvancedInstrument::CashAtExpiry { amount, maturity } => {
+                    let pv =
+                        amount * (-ctx.shifted_market.discount_curve.integral_raw(*maturity)).exp();
+                    let r0 = ctx.shifted_market.discount_curve.forward_rate_raw(0.0);
+                    accumulate_pv_theta(&mut out_grid, *qty, ctx.metric, pv, r0 * pv);
+                }
+                AdvancedInstrument::RcBondOnly(rc) => {
+                    let (pv, theta) = rc.bond_pv_theta_at(&ctx.shifted_market.discount_curve, 0.0);
+                    accumulate_pv_theta(&mut out_grid, *qty, ctx.metric, pv, theta);
+                }
+            }
+            Ok(out_grid)
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    let mut total = vec![0.0; total_cells];
+    match ctx.metric {
+        RiskMetric::Pv => {
+            for iy in 0..ny {
+                let row = iy * nx;
+                for (ix, &s) in ctx.spots.iter().enumerate() {
+                    total[row + ix] = ctx.cash + ctx.shares * s;
+                }
+            }
+        }
+        RiskMetric::Delta => total.fill(ctx.shares),
+        RiskMetric::Gamma
+        | RiskMetric::Vega
+        | RiskMetric::Vanna
+        | RiskMetric::Volga
+        | RiskMetric::Charm
+        | RiskMetric::Theta => {}
+    }
+
+    for grid in inst_grids {
+        for i in 0..total_cells {
+            total[i] += grid[i];
+        }
+    }
+    Ok(total.into_iter().map(|v| v as f32).collect())
 }
 
 fn eval_spot_vs_vol_direct(

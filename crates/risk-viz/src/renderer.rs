@@ -30,6 +30,7 @@ pub struct SurfaceRenderResources {
     index_capacity: usize,
     index_count: u32,
     grid_vertex_buffer: wgpu::Buffer,
+    grid_vertex_capacity: usize,
     grid_vertex_count: u32,
     uploaded_mesh_gen: u64,
     uploaded_grid_height: f32,
@@ -127,12 +128,8 @@ impl SurfaceRenderResources {
         let index_buffer = create_index_buffer(device, initial_i_cap);
 
         let initial_grid = build_reference_grid(0.65);
-        let grid_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("reference_grid_vertex_buffer"),
-            size: std::mem::size_of_val(initial_grid.as_slice()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let grid_vertex_capacity = initial_grid.len().max(1);
+        let grid_vertex_buffer = create_grid_vertex_buffer(device, grid_vertex_capacity);
 
         Self {
             surface_pipeline,
@@ -145,6 +142,7 @@ impl SurfaceRenderResources {
             index_capacity: initial_i_cap,
             index_count: 0,
             grid_vertex_buffer,
+            grid_vertex_capacity,
             grid_vertex_count: initial_grid.len() as u32,
             uploaded_mesh_gen: 0,
             uploaded_grid_height: -1.0, // forces initial upload on first frame
@@ -277,6 +275,16 @@ fn create_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer 
     })
 }
 
+fn create_grid_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
+    let bytes = (capacity.max(1) * std::mem::size_of::<LineVertex>()) as u64;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("reference_grid_vertex_buffer"),
+        size: bytes,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 fn create_index_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     let bytes = (capacity.max(1) * std::mem::size_of::<u32>()) as u64;
     device.create_buffer(&wgpu::BufferDescriptor {
@@ -343,11 +351,17 @@ impl CallbackTrait for SurfacePaintCallback {
 
         if (self.grid_height_scale - res.uploaded_grid_height).abs() > 1e-4 {
             let grid_verts = build_reference_grid(self.grid_height_scale);
-            queue.write_buffer(
-                &res.grid_vertex_buffer,
-                0,
-                bytemuck::cast_slice(&grid_verts),
-            );
+            if grid_verts.len() > res.grid_vertex_capacity {
+                res.grid_vertex_buffer = create_grid_vertex_buffer(device, grid_verts.len());
+                res.grid_vertex_capacity = grid_verts.len();
+            }
+            if !grid_verts.is_empty() {
+                queue.write_buffer(
+                    &res.grid_vertex_buffer,
+                    0,
+                    bytemuck::cast_slice(&grid_verts),
+                );
+            }
             res.grid_vertex_count = grid_verts.len() as u32;
             res.uploaded_grid_height = self.grid_height_scale;
         }

@@ -12,308 +12,17 @@ use crate::{
     instrument::{
         BarrierMonitoring, BarrierOption, Instrument, OptionType, RebateTiming, ReverseConvertible,
     },
-    market::{CashDividend, YieldCurve},
+    market::YieldCurve,
     pde::{
-        grid::{SpatialGrid, TimeDiscretization, TimeGrid},
-        tridiag::{ThomasWorkspace, pchip_eval, pchip_slopes, solve_tridiagonal},
+        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeWorkspace},
+        grid::{SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
+        tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
     },
-    types::TailThreshold,
+    portfolio::RiskMetric,
 };
 
 const TIME_TOL: f64 = 1e-12;
 const DEFAULT_VOL_BUMP: f64 = 5e-4;
-
-/// Left-tail convention when mapping `V(S, t_i^-) = V(S_post, t_i^+)` across a discrete
-/// cash dividend `D_i` so spots never become negative.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub enum DividendPolicy {
-    /// Pure cash dividend floored at zero: `S_post = max(S - D_i, 0)`.
-    #[default]
-    FlooredCash,
-    /// Cash dividend `D_i` for `S >= threshold * D_i`, smoothly switching to
-    /// proportional dividend `S * (1 - 1 / threshold)` in the left tail.
-    ///
-    /// Continuous at `S = threshold * D_i` and strictly positive for all `S > 0`.
-    ProportionalTail(TailThreshold),
-}
-
-impl DividendPolicy {
-    /// Creates a validated [`DividendPolicy::ProportionalTail`] requiring `threshold_multiple > 1.0`.
-    ///
-    /// # Errors
-    /// Returns [`DomainError::NotFinite`] or [`DomainError::OutOfRange`] if invalid.
-    pub fn proportional_tail(threshold_multiple: f64) -> Result<Self, DomainError> {
-        TailThreshold::new(threshold_multiple).map(Self::ProportionalTail)
-    }
-
-    /// Standard 2x proportional-tail convention (`S < 2 * D_i`).
-    #[must_use]
-    pub const fn proportional_tail_default() -> Self {
-        Self::ProportionalTail(TailThreshold::TWO)
-    }
-
-    /// Maps a pre-dividend spot `spot` to its post-dividend spot `S_post >= 0`.
-    #[inline]
-    pub fn post_dividend_spot(self, spot: f64, div_amount: f64) -> f64 {
-        if div_amount <= 0.0 {
-            return spot;
-        }
-        match self {
-            Self::FlooredCash => (spot - div_amount).max(0.0),
-            Self::ProportionalTail(threshold_multiple) => {
-                let mult = threshold_multiple.value();
-                let threshold = mult * div_amount;
-                if spot >= threshold {
-                    spot - div_amount
-                } else {
-                    (spot * (1.0 - 1.0 / mult)).max(0.0)
-                }
-            }
-        }
-    }
-
-    /// Short human-readable label for UI.
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::FlooredCash => "Floored Cash",
-            Self::ProportionalTail(_) => "Proportional Tail",
-        }
-    }
-}
-
-/// Numerical discretization configuration for the 1D PDE solver.
-///
-/// All grid/stepping invariants are enforced at construction.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PdeConfig {
-    space_steps: usize,
-    time_steps_per_year: usize,
-    min_time_steps: usize,
-    rannacher_half_steps: usize,
-    stretch_factor: f64,
-    dividend_policy: DividendPolicy,
-}
-
-impl Default for PdeConfig {
-    fn default() -> Self {
-        Self::interactive()
-    }
-}
-
-impl PdeConfig {
-    /// Fast configuration balanced for real-time 3D visualization in `risk-viz`.
-    #[must_use]
-    pub const fn interactive() -> Self {
-        Self {
-            space_steps: 120,
-            time_steps_per_year: 60,
-            min_time_steps: 24,
-            rannacher_half_steps: 4,
-            stretch_factor: 0.15,
-            dividend_policy: DividendPolicy::FlooredCash,
-        }
-    }
-
-    /// High-accuracy configuration for verification, pricing reports, and deep inspection.
-    #[must_use]
-    pub const fn accurate() -> Self {
-        Self {
-            space_steps: 240,
-            time_steps_per_year: 120,
-            min_time_steps: 48,
-            rannacher_half_steps: 4,
-            stretch_factor: 0.15,
-            dividend_policy: DividendPolicy::FlooredCash,
-        }
-    }
-
-    /// Creates a validated custom PDE configuration.
-    ///
-    /// # Errors
-    /// Returns [`DomainError::InvalidGrid`] if any parameter is out of range.
-    pub fn new(
-        space_steps: usize,
-        time_steps_per_year: usize,
-        min_time_steps: usize,
-        rannacher_half_steps: usize,
-        stretch_factor: f64,
-        dividend_policy: DividendPolicy,
-    ) -> Result<Self, DomainError> {
-        if space_steps < 5 {
-            return Err(DomainError::InvalidGrid {
-                reason: "space_steps must be at least 5",
-            });
-        }
-        if time_steps_per_year == 0 || min_time_steps == 0 {
-            return Err(DomainError::InvalidGrid {
-                reason: "time_steps_per_year and min_time_steps must be >= 1",
-            });
-        }
-        if !stretch_factor.is_finite() || stretch_factor <= 0.0 {
-            return Err(DomainError::InvalidGrid {
-                reason: "stretch_factor must be finite and > 0",
-            });
-        }
-        Ok(Self {
-            space_steps,
-            time_steps_per_year,
-            min_time_steps,
-            rannacher_half_steps,
-            stretch_factor,
-            dividend_policy,
-        })
-    }
-
-    /// Returns a copy with the requested [`DividendPolicy`].
-    #[must_use]
-    pub const fn with_dividend_policy(mut self, dividend_policy: DividendPolicy) -> Self {
-        self.dividend_policy = dividend_policy;
-        self
-    }
-
-    #[inline]
-    pub const fn space_steps(self) -> usize {
-        self.space_steps
-    }
-
-    #[inline]
-    pub const fn time_steps_per_year(self) -> usize {
-        self.time_steps_per_year
-    }
-
-    #[inline]
-    pub const fn min_time_steps(self) -> usize {
-        self.min_time_steps
-    }
-
-    #[inline]
-    pub const fn rannacher_half_steps(self) -> usize {
-        self.rannacher_half_steps
-    }
-
-    #[inline]
-    pub const fn stretch_factor(self) -> f64 {
-        self.stretch_factor
-    }
-
-    #[inline]
-    pub const fn dividend_policy(self) -> DividendPolicy {
-        self.dividend_policy
-    }
-}
-
-/// Reusable scratch buffers for zero-allocation PDE solves.
-#[derive(Debug, Clone, Default)]
-pub struct PdeWorkspace {
-    v_curr: Vec<f64>,
-    v_next: Vec<f64>,
-    rhs: Vec<f64>,
-    lower: Vec<f64>,
-    diag: Vec<f64>,
-    upper: Vec<f64>,
-    delta_curr: Vec<f64>,
-    delta_prev: Vec<f64>,
-    gamma_curr: Vec<f64>,
-    slopes: Vec<f64>,
-    thomas: ThomasWorkspace,
-    scratch_sub: PdeSnapshotSet,
-}
-
-impl PdeWorkspace {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn ensure_len(&mut self, n: usize) {
-        if self.v_curr.len() < n {
-            self.v_curr.resize(n, 0.0);
-            self.v_next.resize(n, 0.0);
-            self.rhs.resize(n, 0.0);
-            self.lower.resize(n, 0.0);
-            self.diag.resize(n, 0.0);
-            self.upper.resize(n, 0.0);
-            self.delta_curr.resize(n, 0.0);
-            self.delta_prev.resize(n, 0.0);
-            self.gamma_curr.resize(n, 0.0);
-            self.slopes.resize(n, 0.0);
-        }
-    }
-}
-
-/// Slice outputs produced by a single PDE backward pass at requested `(spot, time)` snapshots.
-///
-/// Layout: `pv[snap_idx * n_spots + spot_idx]` (and likewise for `delta`, `gamma`, `theta`, `charm`).
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PdeSnapshotSet {
-    pub(crate) n_spots: usize,
-    pub(crate) n_snaps: usize,
-    pub(crate) pv: Vec<f64>,
-    pub(crate) delta: Vec<f64>,
-    pub(crate) gamma: Vec<f64>,
-    pub(crate) theta: Vec<f64>,
-    pub(crate) charm: Vec<f64>,
-}
-
-impl PdeSnapshotSet {
-    pub(crate) fn zeros(n_spots: usize, n_snaps: usize) -> Self {
-        let total = n_spots * n_snaps;
-        Self {
-            n_spots,
-            n_snaps,
-            pv: vec![0.0; total],
-            delta: vec![0.0; total],
-            gamma: vec![0.0; total],
-            theta: vec![0.0; total],
-            charm: vec![0.0; total],
-        }
-    }
-
-    pub(crate) fn ensure_zeroed(&mut self, n_spots: usize, n_snaps: usize) {
-        let total = n_spots * n_snaps;
-        self.n_spots = n_spots;
-        self.n_snaps = n_snaps;
-        if self.pv.len() == total {
-            self.zero_out();
-        } else {
-            self.pv.resize(total, 0.0);
-            self.delta.resize(total, 0.0);
-            self.gamma.resize(total, 0.0);
-            self.theta.resize(total, 0.0);
-            self.charm.resize(total, 0.0);
-            self.zero_out();
-        }
-    }
-
-    pub(crate) fn zero_out(&mut self) {
-        self.pv.fill(0.0);
-        self.delta.fill(0.0);
-        self.gamma.fill(0.0);
-        self.theta.fill(0.0);
-        self.charm.fill(0.0);
-    }
-
-    pub(crate) fn add_scaled(&mut self, other: &Self, scale: f64) {
-        debug_assert_eq!(self.pv.len(), other.pv.len());
-        for i in 0..self.pv.len() {
-            self.pv[i] += scale * other.pv[i];
-            self.delta[i] += scale * other.delta[i];
-            self.gamma[i] += scale * other.gamma[i];
-            self.theta[i] += scale * other.theta[i];
-            self.charm[i] += scale * other.charm[i];
-        }
-    }
-}
-
-/// Borrowed market inputs for internal PDE kernels (already shifted to `t = 0` or absolute).
-#[derive(Clone, Copy)]
-pub(crate) struct PdeMarket<'a> {
-    pub(crate) vol: f64,
-    pub(crate) discount_curve: &'a YieldCurve,
-    pub(crate) borrow_curve: &'a YieldCurve,
-    /// Validated strictly increasing discrete cash dividends.
-    pub(crate) dividends: &'a [CashDividend],
-    pub(crate) dividend_policy: DividendPolicy,
-}
 
 #[derive(Clone, Copy)]
 enum TerminalPayoff {
@@ -539,48 +248,58 @@ pub(crate) struct FrozenPdePlan {
     time_grid: TimeGrid,
 }
 
+/// Output target for [`accumulate_instrument_vol_sweep_frozen`].
+pub(crate) enum VolSweepTarget<'a> {
+    /// Accumulate both `PV` and `Delta` grids for cross-row vol finite differences (`Vega`/`Vanna`/`Volga`).
+    PvAndDelta {
+        pv_grid: &'a mut [f64],
+        delta_grid: &'a mut [f64],
+    },
+    /// Accumulate a single base metric (`Pv`, `Delta`, `Gamma`, `Charm`, `Theta`) across all vol rows.
+    SingleMetric {
+        metric: RiskMetric,
+        out_grid: &'a mut [f64],
+    },
+}
+
+/// Shared parameters for a frozen-grid volatility sweep.
+#[derive(Clone, Copy)]
+pub(crate) struct VolSweepSpec<'a> {
+    pub(crate) base_market: PdeMarket<'a>,
+    pub(crate) vols: &'a [f64],
+    pub(crate) query_spots: &'a [f64],
+    pub(crate) config: PdeConfig,
+}
+
 #[derive(Clone, Copy)]
 struct VolSweepCtx<'a> {
-    base_market: PdeMarket<'a>,
+    spec: VolSweepSpec<'a>,
     m_max: PdeMarket<'a>,
-    vols: &'a [f64],
-    query_spots: &'a [f64],
-    config: PdeConfig,
 }
 
 /// Evaluates an [`Instrument`] across multiple volatilities on a single **frozen** spatial and
-/// temporal grid sized at `max_vol`, eliminating moving-grid discretization noise when taking
-/// finite differences across adjacent volatility rows (`Vega`, `Vanna`, `Volga`).
-///
-/// Accumulates `+= qty * val` into flat row-major buffers `pv_grid` and `delta_grid`
-/// (`[row_idx * n_spots + spot_idx]`).
-#[allow(clippy::too_many_arguments)]
+/// temporal grid sized at `max_vol`, avoiding `N_y - 1` redundant grid constructions and
+/// eliminating moving-grid discretization noise across volatility rows.
 pub(crate) fn accumulate_instrument_vol_sweep_frozen(
     instrument: &Instrument,
-    base_market: PdeMarket<'_>,
-    vols: &[f64],
-    query_spots: &[f64],
-    config: PdeConfig,
+    spec: VolSweepSpec<'_>,
     qty: f64,
     ws: &mut PdeWorkspace,
-    pv_grid: &mut [f64],
-    delta_grid: &mut [f64],
+    target: &mut VolSweepTarget<'_>,
 ) -> Result<(), DomainError> {
-    let nx = query_spots.len();
-    debug_assert_eq!(vols.len() * nx, pv_grid.len());
-    debug_assert_eq!(vols.len() * nx, delta_grid.len());
-    if vols.is_empty() {
+    if spec.vols.is_empty() {
         return Ok(());
     }
     let sweep = VolSweepCtx {
-        base_market,
+        spec,
         m_max: PdeMarket {
-            vol: vols.iter().copied().fold(base_market.vol, f64::max),
-            ..base_market
+            vol: spec
+                .vols
+                .iter()
+                .copied()
+                .fold(spec.base_market.vol, f64::max),
+            ..spec.base_market
         },
-        vols,
-        query_spots,
-        config,
     };
 
     match instrument {
@@ -593,15 +312,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Vanilla(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(
-                &problem,
-                strike.value(),
-                sweep,
-                qty,
-                ws,
-                pv_grid,
-                delta_grid,
-            )
+            sweep_single_problem_frozen(&problem, strike.value(), sweep, qty, ws, target)
         }
         Instrument::Digital {
             option_type,
@@ -612,25 +323,17 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Digital(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(
-                &problem,
-                strike.value(),
-                sweep,
-                qty,
-                ws,
-                pv_grid,
-                delta_grid,
-            )
+            sweep_single_problem_frozen(&problem, strike.value(), sweep, qty, ws, target)
         }
         Instrument::Barrier(bar) => {
             let k = bar.strike().value();
             match barrier_problems(bar) {
                 BarrierProblems::KnockOut(problem) => {
-                    sweep_single_problem_frozen(&problem, k, sweep, qty, ws, pv_grid, delta_grid)
+                    sweep_single_problem_frozen(&problem, k, sweep, qty, ws, target)
                 }
                 BarrierProblems::KnockIn { vanilla, out_adj } => {
-                    sweep_single_problem_frozen(&vanilla, k, sweep, qty, ws, pv_grid, delta_grid)?;
-                    sweep_single_problem_frozen(&out_adj, k, sweep, -qty, ws, pv_grid, delta_grid)
+                    sweep_single_problem_frozen(&vanilla, k, sweep, qty, ws, target)?;
+                    sweep_single_problem_frozen(&out_adj, k, sweep, -qty, ws, target)
                 }
             }
         }
@@ -638,15 +341,33 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
             let embedded = rc.embedded_put();
             accumulate_instrument_vol_sweep_frozen(
                 &embedded,
-                base_market,
-                vols,
-                query_spots,
-                config,
+                spec,
                 -qty * rc.put_ratio(),
                 ws,
-                pv_grid,
-                delta_grid,
-            )
+                target,
+            )?;
+            // Deterministic bond + coupons have zero vol sensitivity (no effect on PvAndDelta
+            // vol differences), but contribute to PV and Theta in SingleMetric sweeps.
+            if let VolSweepTarget::SingleMetric { metric, out_grid } = target {
+                let (bond_pv, bond_theta) =
+                    rc.bond_pv_theta_at(spec.base_market.discount_curve, 0.0);
+                let add = match *metric {
+                    RiskMetric::Pv => qty * bond_pv,
+                    RiskMetric::Theta => qty * bond_theta,
+                    RiskMetric::Delta
+                    | RiskMetric::Gamma
+                    | RiskMetric::Vega
+                    | RiskMetric::Vanna
+                    | RiskMetric::Volga
+                    | RiskMetric::Charm => 0.0,
+                };
+                if add != 0.0 {
+                    for cell in out_grid.iter_mut() {
+                        *cell += add;
+                    }
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -657,32 +378,59 @@ fn sweep_single_problem_frozen(
     sweep: VolSweepCtx<'_>,
     scale: f64,
     ws: &mut PdeWorkspace,
-    pv_grid: &mut [f64],
-    delta_grid: &mut [f64],
+    target: &mut VolSweepTarget<'_>,
 ) -> Result<(), DomainError> {
     let snaps = [0.0];
-    let nx = sweep.query_spots.len();
+    let nx = sweep.spec.query_spots.len();
     let plan = build_plan(
         problem,
         strike,
         sweep.m_max,
-        sweep.query_spots,
+        sweep.spec.query_spots,
         &snaps,
-        sweep.config,
+        sweep.spec.config,
     )?;
     let mut buf = std::mem::take(&mut ws.scratch_sub);
     buf.ensure_zeroed(nx, 1);
     let res = (|| {
-        for (row_idx, &sigma) in sweep.vols.iter().enumerate() {
+        for (row_idx, &sigma) in sweep.spec.vols.iter().enumerate() {
             let m = PdeMarket {
                 vol: sigma,
-                ..sweep.base_market
+                ..sweep.spec.base_market
             };
-            solve_problem_with_plan(problem, &plan, m, sweep.query_spots, &snaps, ws, &mut buf)?;
+            solve_problem_with_plan(
+                problem,
+                &plan,
+                m,
+                sweep.spec.query_spots,
+                &snaps,
+                ws,
+                &mut buf,
+            )?;
             let row = row_idx * nx;
-            for ix in 0..nx {
-                pv_grid[row + ix] += scale * buf.pv[ix];
-                delta_grid[row + ix] += scale * buf.delta[ix];
+            match target {
+                VolSweepTarget::PvAndDelta {
+                    pv_grid,
+                    delta_grid,
+                } => {
+                    for ix in 0..nx {
+                        pv_grid[row + ix] += scale * buf.pv[ix];
+                        delta_grid[row + ix] += scale * buf.delta[ix];
+                    }
+                }
+                VolSweepTarget::SingleMetric { metric, out_grid } => {
+                    for ix in 0..nx {
+                        let v = match *metric {
+                            RiskMetric::Pv => buf.pv[ix],
+                            RiskMetric::Delta => buf.delta[ix],
+                            RiskMetric::Gamma => buf.gamma[ix],
+                            RiskMetric::Charm => buf.charm[ix],
+                            RiskMetric::Theta => buf.theta[ix],
+                            RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
+                        };
+                        out_grid[row + ix] += scale * v;
+                    }
+                }
             }
         }
         Ok(())
@@ -812,48 +560,59 @@ fn barrier_boundary_conditions(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct VolBumpQuery<'a> {
+    market: PdeMarket<'a>,
+    m_dn: PdeMarket<'a>,
+    m_up: PdeMarket<'a>,
+    query_spots: &'a [f64],
+    snapshot_times: &'a [f64],
+    config: PdeConfig,
+    need_volga: bool,
+}
+
 fn solve_frozen_single_problem(
     problem: &PdeProblem<'_>,
     strike: f64,
-    market: PdeMarket<'_>,
-    m_dn: PdeMarket<'_>,
-    m_up: PdeMarket<'_>,
-    query_spots: &[f64],
-    snapshot_times: &[f64],
-    config: PdeConfig,
-    need_volga: bool,
+    q: &VolBumpQuery<'_>,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
-    let plan = build_plan(problem, strike, m_up, query_spots, snapshot_times, config)?;
-    let mut out_dn = PdeSnapshotSet::zeros(query_spots.len(), snapshot_times.len());
-    let mut out_up = PdeSnapshotSet::zeros(query_spots.len(), snapshot_times.len());
+    let plan = build_plan(
+        problem,
+        strike,
+        q.m_up,
+        q.query_spots,
+        q.snapshot_times,
+        q.config,
+    )?;
+    let mut out_dn = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
+    let mut out_up = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
     solve_problem_with_plan(
         problem,
         &plan,
-        m_dn,
-        query_spots,
-        snapshot_times,
+        q.m_dn,
+        q.query_spots,
+        q.snapshot_times,
         ws,
         &mut out_dn,
     )?;
     solve_problem_with_plan(
         problem,
         &plan,
-        m_up,
-        query_spots,
-        snapshot_times,
+        q.m_up,
+        q.query_spots,
+        q.snapshot_times,
         ws,
         &mut out_up,
     )?;
-    let out_mid = if need_volga {
-        let mut mid = PdeSnapshotSet::zeros(query_spots.len(), snapshot_times.len());
+    let out_mid = if q.need_volga {
+        let mut mid = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
         solve_problem_with_plan(
             problem,
             &plan,
-            market,
-            query_spots,
-            snapshot_times,
+            q.market,
+            q.query_spots,
+            q.snapshot_times,
             ws,
             &mut mid,
         )?;
@@ -876,13 +635,20 @@ pub(crate) fn solve_instrument_vol_bumps(
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
     let dvol = effective_vol_bump(market.vol);
-    let m_up = PdeMarket {
-        vol: market.vol + dvol,
-        ..market
-    };
-    let m_dn = PdeMarket {
-        vol: market.vol - dvol,
-        ..market
+    let q = VolBumpQuery {
+        market,
+        m_up: PdeMarket {
+            vol: market.vol + dvol,
+            ..market
+        },
+        m_dn: PdeMarket {
+            vol: market.vol - dvol,
+            ..market
+        },
+        query_spots,
+        snapshot_times,
+        config,
+        need_volga,
     };
 
     match instrument {
@@ -895,18 +661,7 @@ pub(crate) fn solve_instrument_vol_bumps(
                 TerminalPayoff::Vanilla(*option_type, strike.value()),
                 maturity.years(),
             );
-            solve_frozen_single_problem(
-                &problem,
-                strike.value(),
-                market,
-                m_dn,
-                m_up,
-                query_spots,
-                snapshot_times,
-                config,
-                need_volga,
-                ws,
-            )
+            solve_frozen_single_problem(&problem, strike.value(), &q, ws)
         }
         Instrument::Digital {
             option_type,
@@ -917,30 +672,9 @@ pub(crate) fn solve_instrument_vol_bumps(
                 TerminalPayoff::Digital(*option_type, strike.value()),
                 maturity.years(),
             );
-            solve_frozen_single_problem(
-                &problem,
-                strike.value(),
-                market,
-                m_dn,
-                m_up,
-                query_spots,
-                snapshot_times,
-                config,
-                need_volga,
-                ws,
-            )
+            solve_frozen_single_problem(&problem, strike.value(), &q, ws)
         }
-        Instrument::Barrier(bar) => solve_barrier_frozen(
-            bar,
-            market,
-            m_dn,
-            m_up,
-            query_spots,
-            snapshot_times,
-            config,
-            need_volga,
-            ws,
-        ),
+        Instrument::Barrier(bar) => solve_barrier_frozen(bar, &q, ws),
         Instrument::ReverseConvertible(rc) => {
             let embedded = rc.embedded_put();
             let ratio = rc.put_ratio();
@@ -1045,57 +779,18 @@ fn solve_barrier_into(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_barrier_frozen(
     bar: &BarrierOption,
-    market: PdeMarket<'_>,
-    m_dn: PdeMarket<'_>,
-    m_up: PdeMarket<'_>,
-    query_spots: &[f64],
-    snapshot_times: &[f64],
-    config: PdeConfig,
-    need_volga: bool,
+    q: &VolBumpQuery<'_>,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
     let k = bar.strike().value();
     match barrier_problems(bar) {
-        BarrierProblems::KnockOut(problem) => solve_frozen_single_problem(
-            &problem,
-            k,
-            market,
-            m_dn,
-            m_up,
-            query_spots,
-            snapshot_times,
-            config,
-            need_volga,
-            ws,
-        ),
+        BarrierProblems::KnockOut(problem) => solve_frozen_single_problem(&problem, k, q, ws),
         BarrierProblems::KnockIn { vanilla, out_adj } => {
-            let (mut out_dn, mut out_up, mut out_mid) = solve_frozen_single_problem(
-                &vanilla,
-                k,
-                market,
-                m_dn,
-                m_up,
-                query_spots,
-                snapshot_times,
-                config,
-                need_volga,
-                ws,
-            )?;
-            let (o_dn, o_up, o_mid) = solve_frozen_single_problem(
-                &out_adj,
-                k,
-                market,
-                m_dn,
-                m_up,
-                query_spots,
-                snapshot_times,
-                config,
-                need_volga,
-                ws,
-            )?;
+            let (mut out_dn, mut out_up, mut out_mid) =
+                solve_frozen_single_problem(&vanilla, k, q, ws)?;
+            let (o_dn, o_up, o_mid) = solve_frozen_single_problem(&out_adj, k, q, ws)?;
             out_dn.add_scaled(&o_dn, -1.0);
             out_up.add_scaled(&o_up, -1.0);
             if let (Some(mid), Some(om)) = (&mut out_mid, &o_mid) {
@@ -1183,8 +878,8 @@ fn build_plan(
         s_min,
         s_max,
         focus,
-        config.stretch_factor,
-        config.space_steps + 1,
+        config.stretch_factor(),
+        config.space_steps() + 1,
     )?;
 
     let t_start = snapshot_times
@@ -1201,9 +896,9 @@ fn build_plan(
         problem.discrete_obs_times,
         snapshot_times,
         TimeDiscretization {
-            steps_per_year: config.time_steps_per_year,
-            min_steps: config.min_time_steps,
-            rannacher_half_steps: config.rannacher_half_steps,
+            steps_per_year: config.time_steps_per_year(),
+            min_steps: config.min_time_steps(),
+            rannacher_half_steps: config.rannacher_half_steps(),
         },
     )?;
 
@@ -1243,16 +938,7 @@ fn solve_problem_with_plan(
         if dt <= 0.0 {
             continue;
         }
-        assemble_tridiag_step(
-            problem,
-            grid,
-            market,
-            step.t_low,
-            step.t_high,
-            step.theta,
-            sigma_sq,
-            ws,
-        );
+        assemble_tridiag_step(problem, grid, market, *step, sigma_sq, ws);
 
         let need_charm_prev = step
             .end_knot
@@ -1287,10 +973,12 @@ fn solve_problem_with_plan(
                         problem,
                         grid,
                         market,
-                        knot.time,
-                        prev_time,
+                        SnapshotMeta {
+                            t_snap: knot.time,
+                            prev_time,
+                            snap_idx,
+                        },
                         query_spots,
-                        snap_idx,
                         ws,
                         out,
                     );
@@ -1342,10 +1030,12 @@ fn initialize_terminal_state(
                 problem,
                 grid,
                 market,
-                problem.maturity,
-                None,
+                SnapshotMeta {
+                    t_snap: problem.maturity,
+                    prev_time: None,
+                    snap_idx,
+                },
                 query_spots,
-                snap_idx,
                 ws,
                 out,
             );
@@ -1353,17 +1043,17 @@ fn initialize_terminal_state(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_tridiag_step(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
-    t_low: f64,
-    t_high: f64,
-    theta: f64,
+    step: TimeStep,
     sigma_sq: f64,
     ws: &mut PdeWorkspace,
 ) {
+    let t_low = step.t_low;
+    let t_high = step.t_high;
+    let theta = step.theta;
     let n = grid.len();
     let dt = t_high - t_low;
     let one_minus_theta = 1.0 - theta;
@@ -1573,18 +1263,25 @@ fn apply_discrete_barrier_projection(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct SnapshotMeta {
+    t_snap: f64,
+    prev_time: Option<f64>,
+    snap_idx: usize,
+}
+
 fn record_snapshot(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
-    t_snap: f64,
-    prev_time: Option<f64>,
+    meta: SnapshotMeta,
     query_spots: &[f64],
-    snap_idx: usize,
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) {
+    let t_snap = meta.t_snap;
+    let prev_time = meta.prev_time;
+    let snap_idx = meta.snap_idx;
     let n = grid.len();
     let n_spots = query_spots.len();
     let row = snap_idx * n_spots;

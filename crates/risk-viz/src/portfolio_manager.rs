@@ -3,10 +3,10 @@
 
 use eframe::egui::{self, Color32, RichText};
 use risk_core::{
-    AnalyticKind, BarrierKind, BarrierLevel, BarrierMonitoring, BarrierOption, DomainError, Greeks,
-    Instrument, MarketData, NonNegativeF64, ObservationSchedule, OptionType, PdeConfig, Portfolio,
-    PositiveF64, PricingEngine, RebateTiming, ReverseConvertible, Strike, TimeToMaturity,
-    VegaHedgeInstrument, reference_exotic_issuer_spec, reference_issuer_spec,
+    AnalyticKind, BarrierKind, BarrierLevel, BarrierMonitoring, BarrierOption, CouponSchedule,
+    DomainError, Greeks, Instrument, MarketData, NonNegativeF64, ObservationSchedule, OptionType,
+    PdeConfig, Portfolio, PositiveF64, PricingEngine, RebateTiming, ReverseConvertible, Strike,
+    TimeToMaturity, VegaHedgeInstrument, reference_exotic_issuer_spec, reference_issuer_spec,
     solve_delta_hedge_with_engine, solve_delta_vega_hedge_with_engine,
     zero_pv_cash_offset_with_engine,
 };
@@ -78,6 +78,8 @@ pub enum EditableLeg {
         strike: f64,
         maturity: f64,
         coupon_pct: f64,
+        /// Coupon frequency (`1` = bullet/annual, `2` = semi-annual, `4` = quarterly, etc.).
+        coupon_freq: usize,
         /// `None` for standard RC; `Some(b)` for Barrier Reverse Convertible (Down-and-In Put).
         knock_in_barrier: Option<f64>,
         discrete_obs_count: Option<usize>,
@@ -139,12 +141,20 @@ impl EditableLeg {
                 let t_mat = rc.maturity().years().max(1e-9);
                 let total_coupons: f64 = rc.coupons().as_slice().iter().map(|c| c.amount()).sum();
                 let coupon_pct = (total_coupons / (rc.notional().value() * t_mat)) * 100.0;
+                let n_coupons = rc.coupons().as_slice().len();
+                #[allow(clippy::cast_sign_loss)]
+                let coupon_freq = if n_coupons <= 1 {
+                    1
+                } else {
+                    ((n_coupons as f64) / t_mat).round().max(1.0) as usize
+                };
                 Self::ReverseConvertible {
                     quantity,
                     notional: rc.notional().value(),
                     strike: rc.strike().value(),
                     maturity: rc.maturity().years(),
                     coupon_pct,
+                    coupon_freq,
                     knock_in_barrier,
                     discrete_obs_count,
                 }
@@ -211,6 +221,7 @@ impl EditableLeg {
                 strike,
                 maturity,
                 coupon_pct,
+                coupon_freq,
                 knock_in_barrier,
                 discrete_obs_count,
             } => {
@@ -218,19 +229,21 @@ impl EditableLeg {
                 let not = PositiveF64::new(notional, "notional")?;
                 let k = Strike::new(strike)?;
                 let rate = NonNegativeF64::new(coupon_pct * 0.01, "coupon_rate")?;
-                let rc = if let Some(b_val) = knock_in_barrier {
-                    let monitoring = build_monitoring(mat, discrete_obs_count)?;
-                    ReverseConvertible::barrier(
-                        not,
-                        k,
-                        mat,
-                        rate,
-                        BarrierLevel::new(b_val)?,
-                        monitoring,
-                    )?
+                let coupons = if mat.is_expired() {
+                    CouponSchedule::empty()
+                } else if coupon_freq <= 1 {
+                    CouponSchedule::bullet(mat, not.value() * rate.value() * mat.years())?
                 } else {
-                    ReverseConvertible::standard(not, k, mat, rate)?
+                    CouponSchedule::periodic(not, rate, mat, coupon_freq)?
                 };
+                let barrier_spec = match knock_in_barrier {
+                    Some(b_val) => {
+                        let monitoring = build_monitoring(mat, discrete_obs_count)?;
+                        Some((BarrierLevel::new(b_val)?, monitoring))
+                    }
+                    None => None,
+                };
+                let rc = ReverseConvertible::new(not, k, mat, coupons, barrier_spec)?;
                 Ok((Instrument::ReverseConvertible(rc), quantity))
             }
         }
@@ -391,6 +404,7 @@ impl NewLegForm {
                 strike: self.strike,
                 maturity: self.maturity,
                 coupon_pct: self.rc_coupon_pct,
+                coupon_freq: 1,
                 knock_in_barrier: self.rc_has_barrier.then_some(self.barrier),
                 discrete_obs_count: self.discrete.then_some(self.obs_count),
             },
