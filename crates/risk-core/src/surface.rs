@@ -312,7 +312,7 @@ fn eval_spot_vs_time(
     build_surface(metric, "Spot", "Time Advance (yr)", &spots, &times, values)
 }
 
-fn build_surface(
+pub(crate) fn build_surface(
     metric: RiskMetric,
     x_label: &'static str,
     y_label: &'static str,

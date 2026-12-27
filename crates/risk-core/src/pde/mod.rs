@@ -13,97 +13,22 @@ use crate::{
     DomainError,
     hedge::{VegaHedgeInstrument, apply_hedge_portfolio, solve_delta_vega_hedge_pde},
     instrument::{
-        BarrierKind, BarrierMonitoring, BarrierOption, Instrument, OptionType, Portfolio, Position,
-        RebateTiming, ReverseConvertible,
+        AdvancedInstrument, BarrierKind, BarrierMonitoring, BarrierOption, Instrument, OptionType,
+        Portfolio, Position, RebateTiming, ReverseConvertible,
     },
     market::MarketData,
     portfolio::{Greeks, RiskMetric},
-    surface::{NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes},
+    surface::{NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, build_surface},
     types::{BarrierLevel, NonNegativeF64, PositiveF64, Strike, TimeAdvance, TimeToMaturity},
 };
 
 pub use solver::{DividendPolicy, PdeConfig, PdeWorkspace};
 use solver::{
-    PdeMarket, PdeSnapshotSet, effective_vol_bump, rc_bond_pv_theta_raw, solve_instrument_into,
-    solve_instrument_snapshots, solve_instrument_vol_bumps,
+    PdeMarket, PdeSnapshotSet, accumulate_instrument_vol_sweep_frozen, effective_vol_bump,
+    solve_instrument_into, solve_instrument_snapshots, solve_instrument_vol_bumps,
 };
 
 const TIME_TOL: f64 = 1e-12;
-
-/// Materializes a [`DividendSchedule`] as `(ex_time, amount)` tuples for the PDE kernel.
-fn dividends_vec(market: &MarketData) -> Vec<(f64, f64)> {
-    market
-        .dividends
-        .as_slice()
-        .iter()
-        .map(|d| (d.ex_time(), d.amount()))
-        .collect()
-}
-
-/// Evaluates intrinsic payoff for an expired instrument (`rem_t == 0`) at spot `s`.
-fn expiry_payoff_value(instrument: &Instrument, spot: f64) -> f64 {
-    match instrument {
-        Instrument::Vanilla {
-            option_type: OptionType::Call,
-            strike,
-            ..
-        } => (spot - strike.value()).max(0.0),
-        Instrument::Vanilla {
-            option_type: OptionType::Put,
-            strike,
-            ..
-        } => (strike.value() - spot).max(0.0),
-        Instrument::Digital {
-            option_type: OptionType::Call,
-            strike,
-            ..
-        } => {
-            if spot > strike.value() {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Instrument::Digital {
-            option_type: OptionType::Put,
-            strike,
-            ..
-        } => {
-            if spot < strike.value() {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        Instrument::Barrier(bar) => {
-            let knocked = if bar.barrier_kind.is_down() {
-                spot <= bar.barrier.value()
-            } else {
-                spot >= bar.barrier.value()
-            };
-            let vanilla = match bar.option_type {
-                OptionType::Call => (spot - bar.strike.value()).max(0.0),
-                OptionType::Put => (bar.strike.value() - spot).max(0.0),
-            };
-            if bar.barrier_kind.is_knock_out() {
-                if knocked { bar.rebate.value() } else { vanilla }
-            } else if knocked {
-                vanilla
-            } else {
-                bar.rebate.value()
-            }
-        }
-        Instrument::ReverseConvertible(rc) => {
-            let put = (rc.strike.value() - spot).max(0.0);
-            let put_active = match &rc.knock_in_barrier {
-                None => true,
-                Some((bar, _)) => spot <= bar.value(),
-            };
-            let put_val = if put_active { put } else { 0.0 };
-            rc.notional.value() - rc.put_ratio() * put_val
-        }
-    }
-}
 
 /// Evaluates all 8 risk metrics for a single [`Instrument`] using the 1D Crank-Nicolson PDE solver.
 ///
@@ -115,13 +40,12 @@ pub fn price_instrument_pde(
     config: PdeConfig,
 ) -> Result<Greeks, DomainError> {
     let mut ws = PdeWorkspace::new();
-    let divs = dividends_vec(market);
     let pde_mkt = PdeMarket {
         vol: market.flat_vol.value(),
         discount_curve: &market.discount_curve,
         borrow_curve: &market.borrow_curve,
-        dividends: &divs,
-        dividend_policy: config.dividend_policy,
+        dividends: market.dividends.as_slice(),
+        dividend_policy: config.dividend_policy(),
     };
     price_instrument_with_ws(instrument, pde_mkt, market.spot.value(), config, &mut ws)
 }
@@ -134,153 +58,40 @@ fn price_instrument_with_ws(
     ws: &mut PdeWorkspace,
 ) -> Result<Greeks, DomainError> {
     // Handle expired instruments cleanly without calling PDE solver.
-    let mat = instrument_maturity(instrument);
+    let mat = instrument.maturity().years();
     if mat <= TIME_TOL {
         return Ok(Greeks {
-            pv: expiry_payoff_value(instrument, spot),
+            pv: instrument.expiry_payoff(spot),
             ..Greeks::ZERO
         });
     }
 
     let spots = [spot];
     let snaps = [0.0];
-    let base = solve_instrument_snapshots(instrument, market, &spots, &snaps, config, ws)?;
     let dvol = effective_vol_bump(market.vol);
     let (dn, up, mid) =
         solve_instrument_vol_bumps(instrument, market, &spots, &snaps, config, true, ws)?;
-    let mid_pv = mid.map_or(base.pv[0], |m| m.pv[0]);
+    let base = mid.as_ref().ok_or(DomainError::PdeFailure {
+        reason: "missing center snapshot from frozen vol-bump solve",
+    })?;
+
+    let (bond_pv, bond_theta) = match instrument {
+        Instrument::ReverseConvertible(rc) => rc.bond_pv_theta_at(market.discount_curve, 0.0),
+        Instrument::Vanilla { .. } | Instrument::Digital { .. } | Instrument::Barrier(_) => {
+            (0.0, 0.0)
+        }
+    };
 
     Ok(Greeks {
-        pv: base.pv[0],
+        pv: base.pv[0] + bond_pv,
         delta: base.delta[0],
         gamma: base.gamma[0],
         vega: (up.pv[0] - dn.pv[0]) / (2.0 * dvol),
         vanna: (up.delta[0] - dn.delta[0]) / (2.0 * dvol),
-        volga: (up.pv[0] - 2.0 * mid_pv + dn.pv[0]) / (dvol * dvol),
+        volga: (up.pv[0] - 2.0 * base.pv[0] + dn.pv[0]) / (dvol * dvol),
         charm: base.charm[0],
-        theta: base.theta[0],
+        theta: base.theta[0] + bond_theta,
     })
-}
-
-fn instrument_maturity(instrument: &Instrument) -> f64 {
-    match instrument {
-        Instrument::Vanilla { maturity, .. } | Instrument::Digital { maturity, .. } => {
-            maturity.years()
-        }
-        Instrument::Barrier(bar) => bar.maturity.years(),
-        Instrument::ReverseConvertible(rc) => rc.maturity.years(),
-    }
-}
-
-/// Result of advancing a live instrument forward in valuation time by `dt`.
-enum AdvancedInstrument {
-    Live(Instrument),
-    Expired,
-    /// Deterministic discounted cash payout (e.g. Knock-In with no remaining discrete observations).
-    CashAtExpiry {
-        amount: f64,
-        maturity: f64,
-    },
-    /// Reverse Convertible whose discrete Knock-In barrier expired unhit (pure bond + coupons).
-    RcBondOnly(ReverseConvertible),
-}
-
-fn advance_instrument(instrument: &Instrument, dt: TimeAdvance) -> AdvancedInstrument {
-    if dt.is_zero() {
-        return AdvancedInstrument::Live(instrument.clone());
-    }
-    match instrument {
-        Instrument::Vanilla {
-            option_type,
-            strike,
-            maturity,
-        } => {
-            let rem = maturity.advance(dt);
-            if rem.years() <= TIME_TOL {
-                AdvancedInstrument::Expired
-            } else {
-                AdvancedInstrument::Live(Instrument::Vanilla {
-                    option_type: *option_type,
-                    strike: *strike,
-                    maturity: rem,
-                })
-            }
-        }
-        Instrument::Digital {
-            option_type,
-            strike,
-            maturity,
-        } => {
-            let rem = maturity.advance(dt);
-            if rem.years() <= TIME_TOL {
-                AdvancedInstrument::Expired
-            } else {
-                AdvancedInstrument::Live(Instrument::Digital {
-                    option_type: *option_type,
-                    strike: *strike,
-                    maturity: rem,
-                })
-            }
-        }
-        Instrument::Barrier(bar) => {
-            let (shifted, has_obs) = bar.advance_time_with_monitoring(dt);
-            if shifted.maturity.years() <= TIME_TOL {
-                AdvancedInstrument::Expired
-            } else if !has_obs {
-                if bar.barrier_kind.is_knock_out() {
-                    AdvancedInstrument::Live(Instrument::Vanilla {
-                        option_type: shifted.option_type,
-                        strike: shifted.strike,
-                        maturity: shifted.maturity,
-                    })
-                } else {
-                    AdvancedInstrument::CashAtExpiry {
-                        amount: shifted.rebate.value(),
-                        maturity: shifted.maturity.years(),
-                    }
-                }
-            } else {
-                AdvancedInstrument::Live(Instrument::Barrier(shifted))
-            }
-        }
-        Instrument::ReverseConvertible(rc) => {
-            let rem = rc.maturity.advance(dt);
-            if rem.years() <= TIME_TOL {
-                AdvancedInstrument::Expired
-            } else {
-                let coupons = rc.coupons.advance_time(dt);
-                match &rc.knock_in_barrier {
-                    None => AdvancedInstrument::Live(Instrument::ReverseConvertible(
-                        ReverseConvertible {
-                            notional: rc.notional,
-                            strike: rc.strike,
-                            maturity: rem,
-                            coupons,
-                            knock_in_barrier: None,
-                        },
-                    )),
-                    Some((barrier, mon)) => match mon.advance_time(dt) {
-                        Some(rem_mon) => AdvancedInstrument::Live(Instrument::ReverseConvertible(
-                            ReverseConvertible {
-                                notional: rc.notional,
-                                strike: rc.strike,
-                                maturity: rem,
-                                coupons,
-                                knock_in_barrier: Some((*barrier, rem_mon)),
-                            },
-                        )),
-                        None => AdvancedInstrument::RcBondOnly(ReverseConvertible {
-                            notional: rc.notional,
-                            strike: rc.strike,
-                            maturity: rem,
-                            coupons,
-                            knock_in_barrier: None,
-                        }),
-                    },
-                }
-            }
-        }
-    }
 }
 
 /// Evaluates all 8 risk metrics across a [`Portfolio`] at `market` and calendar time advance `dt`.
@@ -297,13 +108,12 @@ pub fn price_portfolio_pde(
         return price_portfolio_pde_at_market(portfolio, market, config);
     }
     let shifted_market = market.advance_time(time_advance);
-    let divs = dividends_vec(&shifted_market);
     let pde_mkt = PdeMarket {
         vol: shifted_market.flat_vol.value(),
         discount_curve: &shifted_market.discount_curve,
         borrow_curve: &shifted_market.borrow_curve,
-        dividends: &divs,
-        dividend_policy: config.dividend_policy,
+        dividends: shifted_market.dividends.as_slice(),
+        dividend_policy: config.dividend_policy(),
     };
 
     let spot = shifted_market.spot.value();
@@ -315,12 +125,12 @@ pub fn price_portfolio_pde(
     let mut ws = PdeWorkspace::new();
 
     for pos in portfolio.positions() {
-        let g = match advance_instrument(&pos.instrument, time_advance) {
+        let g = match pos.instrument().advance_time(time_advance) {
             AdvancedInstrument::Live(inst) => {
                 price_instrument_with_ws(&inst, pde_mkt, spot, config, &mut ws)?
             }
             AdvancedInstrument::Expired => Greeks {
-                pv: expiry_payoff_value(&pos.instrument, spot),
+                pv: pos.instrument().expiry_payoff(spot),
                 ..Greeks::ZERO
             },
             AdvancedInstrument::CashAtExpiry { amount, maturity } => {
@@ -333,7 +143,7 @@ pub fn price_portfolio_pde(
                 }
             }
             AdvancedInstrument::RcBondOnly(rc) => {
-                let (pv, theta) = rc_bond_pv_theta_raw(&rc, &shifted_market.discount_curve, 0.0);
+                let (pv, theta) = rc.bond_pv_theta_at(&shifted_market.discount_curve, 0.0);
                 Greeks {
                     pv,
                     theta,
@@ -341,7 +151,7 @@ pub fn price_portfolio_pde(
                 }
             }
         };
-        total += g.scale(pos.quantity);
+        total += g.scale(pos.quantity());
     }
     Ok(total)
 }
@@ -355,13 +165,12 @@ pub fn price_portfolio_pde_at_market(
     market: &MarketData,
     config: PdeConfig,
 ) -> Result<Greeks, DomainError> {
-    let divs = dividends_vec(market);
     let pde_mkt = PdeMarket {
         vol: market.flat_vol.value(),
         discount_curve: &market.discount_curve,
         borrow_curve: &market.borrow_curve,
-        dividends: &divs,
-        dividend_policy: config.dividend_policy,
+        dividends: market.dividends.as_slice(),
+        dividend_policy: config.dividend_policy(),
     };
     let spot = market.spot.value();
     let mut total = Greeks {
@@ -372,8 +181,8 @@ pub fn price_portfolio_pde_at_market(
     let mut ws = PdeWorkspace::new();
 
     for pos in portfolio.positions() {
-        let g = price_instrument_with_ws(&pos.instrument, pde_mkt, spot, config, &mut ws)?;
-        total += g.scale(pos.quantity);
+        let g = price_instrument_with_ws(pos.instrument(), pde_mkt, spot, config, &mut ws)?;
+        total += g.scale(pos.quantity());
     }
     Ok(total)
 }
@@ -408,11 +217,8 @@ pub fn evaluate_pde_surface(
     }
 }
 
-type VolRow = (Vec<f64>, Vec<f64>);
-
 struct SpotVsVolContext<'a> {
     shifted_market: &'a MarketData,
-    divs: &'a [(f64, f64)],
     advanced: &'a [(AdvancedInstrument, f64, &'a Instrument)],
     spots: &'a [f64],
     vols: &'a [f64],
@@ -436,22 +242,20 @@ fn eval_pde_spot_vs_vol(
     let ny = vols.len();
 
     let shifted_market = market.advance_time(time_advance);
-    let divs = dividends_vec(&shifted_market);
     let advanced: Vec<(AdvancedInstrument, f64, &Instrument)> = portfolio
         .positions()
         .iter()
         .map(|p| {
             (
-                advance_instrument(&p.instrument, time_advance),
-                p.quantity,
-                &p.instrument,
+                p.instrument().advance_time(time_advance),
+                p.quantity(),
+                p.instrument(),
             )
         })
         .collect();
 
     let ctx = SpotVsVolContext {
         shifted_market: &shifted_market,
-        divs: &divs,
         advanced: &advanced,
         spots: &spots,
         vols: &vols,
@@ -496,80 +300,69 @@ fn eval_spot_vs_vol_padded(
     ext_vols.push(vol_axis.min() - dv_axis);
     ext_vols.extend_from_slice(ctx.vols);
     ext_vols.push(vol_axis.max() + dv_axis);
+    let n_ext = ext_vols.len();
 
-    let row_results: Vec<Result<VolRow, DomainError>> = ext_vols
+    let base_mkt = PdeMarket {
+        vol: vol_axis.max() + dv_axis,
+        discount_curve: &ctx.shifted_market.discount_curve,
+        borrow_curve: &ctx.shifted_market.borrow_curve,
+        dividends: ctx.shifted_market.dividends.as_slice(),
+        dividend_policy: ctx.config.dividend_policy(),
+    };
+
+    // Evaluate each live instrument across all ext_vols on a single frozen spatial/time grid
+    // sized at max_vol, eliminating moving-grid discretization noise in Vega/Vanna/Volga.
+    // Expired / CashAtExpiry / RcBondOnly have identically zero vol sensitivity and are skipped.
+    let total_cells = n_ext * nx;
+    let inst_sweeps = ctx
+        .advanced
         .par_iter()
-        .map_init(PdeWorkspace::new, |ws, &sigma| {
-            let pde_mkt = PdeMarket {
-                vol: sigma,
-                discount_curve: &ctx.shifted_market.discount_curve,
-                borrow_curve: &ctx.shifted_market.borrow_curve,
-                dividends: ctx.divs,
-                dividend_policy: ctx.config.dividend_policy,
-            };
-            let mut pv_row = vec![0.0; nx];
-            let mut delta_row = vec![0.0; nx];
-            let mut buf = PdeSnapshotSet::zeros(nx, 1);
-
-            for (adv, qty, orig) in ctx.advanced {
-                match adv {
-                    AdvancedInstrument::Live(inst) => {
-                        solve_instrument_into(
-                            inst,
-                            pde_mkt,
-                            ctx.spots,
-                            &[0.0],
-                            ctx.config,
-                            ws,
-                            &mut buf,
-                        )?;
-                        for ix in 0..nx {
-                            pv_row[ix] += qty * buf.pv[ix];
-                            delta_row[ix] += qty * buf.delta[ix];
-                        }
-                    }
-                    AdvancedInstrument::Expired => {
-                        for (ix, &s) in ctx.spots.iter().enumerate() {
-                            pv_row[ix] += qty * expiry_payoff_value(orig, s);
-                        }
-                    }
-                    AdvancedInstrument::CashAtExpiry { amount, maturity } => {
-                        let pv = amount
-                            * (-ctx.shifted_market.discount_curve.integral_raw(*maturity)).exp();
-                        for c in &mut pv_row {
-                            *c += qty * pv;
-                        }
-                    }
-                    AdvancedInstrument::RcBondOnly(rc) => {
-                        let (pv, _) =
-                            rc_bond_pv_theta_raw(rc, &ctx.shifted_market.discount_curve, 0.0);
-                        for c in &mut pv_row {
-                            *c += qty * pv;
-                        }
-                    }
-                }
-            }
-            Ok((pv_row, delta_row))
+        .filter_map(|(adv, qty, _)| match adv {
+            AdvancedInstrument::Live(inst) => Some((inst, *qty)),
+            AdvancedInstrument::Expired
+            | AdvancedInstrument::CashAtExpiry { .. }
+            | AdvancedInstrument::RcBondOnly(_) => None,
         })
-        .collect();
+        .map_init(PdeWorkspace::new, |ws, (inst, qty)| {
+            let mut pv_grid = vec![0.0; total_cells];
+            let mut delta_grid = vec![0.0; total_cells];
+            accumulate_instrument_vol_sweep_frozen(
+                inst,
+                base_mkt,
+                &ext_vols,
+                ctx.spots,
+                ctx.config,
+                qty,
+                ws,
+                &mut pv_grid,
+                &mut delta_grid,
+            )?;
+            Ok((pv_grid, delta_grid))
+        })
+        .collect::<Result<Vec<_>, DomainError>>()?;
 
-    let mut rows = Vec::with_capacity(row_results.len());
-    for res in row_results {
-        rows.push(res?);
+    let mut pv_grid = vec![0.0; total_cells];
+    let mut delta_grid = vec![0.0; total_cells];
+    for (pvs, deltas) in inst_sweeps {
+        for i in 0..total_cells {
+            pv_grid[i] += pvs[i];
+            delta_grid[i] += deltas[i];
+        }
     }
 
     let mut values = vec![0.0_f32; nx * ny];
     for iy in 0..ny {
-        let (pv_dn, d_dn) = &rows[iy];
-        let (pv_mid, _) = &rows[iy + 1];
-        let (pv_up, d_up) = &rows[iy + 2];
+        let dn = iy * nx;
+        let mid = (iy + 1) * nx;
+        let up = (iy + 2) * nx;
         let out_row = &mut values[iy * nx..(iy + 1) * nx];
         for ix in 0..nx {
             let v = match ctx.metric {
-                RiskMetric::Vega => (pv_up[ix] - pv_dn[ix]) / (2.0 * dv_axis),
-                RiskMetric::Vanna => (d_up[ix] - d_dn[ix]) / (2.0 * dv_axis),
+                RiskMetric::Vega => (pv_grid[up + ix] - pv_grid[dn + ix]) / (2.0 * dv_axis),
+                RiskMetric::Vanna => (delta_grid[up + ix] - delta_grid[dn + ix]) / (2.0 * dv_axis),
                 RiskMetric::Volga => {
-                    (pv_up[ix] - 2.0 * pv_mid[ix] + pv_dn[ix]) / (dv_axis * dv_axis)
+                    (pv_grid[up + ix] - 2.0 * pv_grid[mid + ix] + pv_grid[dn + ix])
+                        / (dv_axis * dv_axis)
                 }
                 RiskMetric::Pv
                 | RiskMetric::Delta
@@ -617,8 +410,8 @@ fn eval_single_vol_row(
         vol: sigma,
         discount_curve: &ctx.shifted_market.discount_curve,
         borrow_curve: &ctx.shifted_market.borrow_curve,
-        dividends: ctx.divs,
-        dividend_policy: ctx.config.dividend_policy,
+        dividends: ctx.shifted_market.dividends.as_slice(),
+        dividend_policy: ctx.config.dividend_policy(),
     };
 
     let mut acc = vec![0.0; nx];
@@ -653,7 +446,18 @@ fn eval_single_vol_row(
                         ctx.metric == RiskMetric::Volga,
                         ws,
                     )?;
-                    accumulate_vol_metric(&mut acc, *qty, ctx.metric, dvol, &dn, &up, mid.as_ref());
+                    accumulate_vol_metric(
+                        &mut acc,
+                        *qty,
+                        ctx.metric,
+                        VolBumpSnapshots {
+                            dn: &dn,
+                            up: &up,
+                            mid: mid.as_ref(),
+                            dvol,
+                        },
+                        0,
+                    );
                 } else {
                     solve_instrument_into(
                         inst,
@@ -664,13 +468,13 @@ fn eval_single_vol_row(
                         ws,
                         &mut buf,
                     )?;
-                    accumulate_base_metric(&mut acc, *qty, ctx.metric, &buf);
+                    accumulate_base_metric(&mut acc, *qty, ctx.metric, &buf, 0);
                 }
             }
             AdvancedInstrument::Expired => {
                 if ctx.metric == RiskMetric::Pv {
                     for (ix, &s) in ctx.spots.iter().enumerate() {
-                        acc[ix] += qty * expiry_payoff_value(orig, s);
+                        acc[ix] += qty * orig.expiry_payoff(s);
                     }
                 }
             }
@@ -681,7 +485,7 @@ fn eval_single_vol_row(
                 accumulate_pv_theta(&mut acc, *qty, ctx.metric, pv, r0 * pv);
             }
             AdvancedInstrument::RcBondOnly(rc) => {
-                let (pv, theta) = rc_bond_pv_theta_raw(rc, &ctx.shifted_market.discount_curve, 0.0);
+                let (pv, theta) = rc.bond_pv_theta_at(&ctx.shifted_market.discount_curve, 0.0);
                 accumulate_pv_theta(&mut acc, *qty, ctx.metric, pv, theta);
             }
         }
@@ -704,18 +508,33 @@ fn accumulate_pv_theta(acc: &mut [f64], qty: f64, metric: RiskMetric, pv: f64, t
 }
 
 #[inline]
-fn accumulate_base_metric(acc: &mut [f64], qty: f64, metric: RiskMetric, buf: &PdeSnapshotSet) {
+fn accumulate_base_metric(
+    acc: &mut [f64],
+    qty: f64,
+    metric: RiskMetric,
+    buf: &PdeSnapshotSet,
+    src_offset: usize,
+) {
     for (ix, cell) in acc.iter_mut().enumerate() {
+        let idx = src_offset + ix;
         let v = match metric {
-            RiskMetric::Pv => buf.pv[ix],
-            RiskMetric::Delta => buf.delta[ix],
-            RiskMetric::Gamma => buf.gamma[ix],
-            RiskMetric::Charm => buf.charm[ix],
-            RiskMetric::Theta => buf.theta[ix],
+            RiskMetric::Pv => buf.pv[idx],
+            RiskMetric::Delta => buf.delta[idx],
+            RiskMetric::Gamma => buf.gamma[idx],
+            RiskMetric::Charm => buf.charm[idx],
+            RiskMetric::Theta => buf.theta[idx],
             RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
         };
         *cell += qty * v;
     }
+}
+
+#[derive(Clone, Copy)]
+struct VolBumpSnapshots<'a> {
+    dn: &'a PdeSnapshotSet,
+    up: &'a PdeSnapshotSet,
+    mid: Option<&'a PdeSnapshotSet>,
+    dvol: f64,
 }
 
 #[inline]
@@ -723,18 +542,17 @@ fn accumulate_vol_metric(
     acc: &mut [f64],
     qty: f64,
     metric: RiskMetric,
-    dvol: f64,
-    dn: &PdeSnapshotSet,
-    up: &PdeSnapshotSet,
-    mid: Option<&PdeSnapshotSet>,
+    snaps: VolBumpSnapshots<'_>,
+    src_offset: usize,
 ) {
     for (ix, cell) in acc.iter_mut().enumerate() {
+        let idx = src_offset + ix;
         let v = match metric {
-            RiskMetric::Vega => (up.pv[ix] - dn.pv[ix]) / (2.0 * dvol),
-            RiskMetric::Vanna => (up.delta[ix] - dn.delta[ix]) / (2.0 * dvol),
+            RiskMetric::Vega => (snaps.up.pv[idx] - snaps.dn.pv[idx]) / (2.0 * snaps.dvol),
+            RiskMetric::Vanna => (snaps.up.delta[idx] - snaps.dn.delta[idx]) / (2.0 * snaps.dvol),
             RiskMetric::Volga => {
-                let m = mid.map_or(0.0, |mm| mm.pv[ix]);
-                (up.pv[ix] - 2.0 * m + dn.pv[ix]) / (dvol * dvol)
+                let m = snaps.mid.map_or(0.0, |mm| mm.pv[idx]);
+                (snaps.up.pv[idx] - 2.0 * m + snaps.dn.pv[idx]) / (snaps.dvol * snaps.dvol)
             }
             RiskMetric::Pv
             | RiskMetric::Delta
@@ -760,14 +578,13 @@ fn eval_pde_spot_vs_time(
     let nx = spots.len();
     let ny = times.len();
     let sigma = vol.value();
-    let divs = dividends_vec(market);
 
     let pde_mkt = PdeMarket {
         vol: sigma,
         discount_curve: &market.discount_curve,
         borrow_curve: &market.borrow_curve,
-        dividends: &divs,
-        dividend_policy: config.dividend_policy,
+        dividends: market.dividends.as_slice(),
+        dividend_policy: config.dividend_policy(),
     };
 
     let inst_contributions: Vec<Result<Vec<f64>, DomainError>> = portfolio
@@ -827,7 +644,7 @@ fn eval_position_time_surface(
 ) -> Result<Vec<f64>, DomainError> {
     let nx = spots.len();
     let ny = times.len();
-    let mat = instrument_maturity(&pos.instrument);
+    let mat = pos.instrument().maturity().years();
     let mut live_indices = Vec::with_capacity(ny);
     let mut live_times = Vec::with_capacity(ny);
     let mut local = vec![0.0; nx * ny];
@@ -838,7 +655,7 @@ fn eval_position_time_surface(
             live_times.push(t.min(mat));
         } else if metric == RiskMetric::Pv {
             for (ix, &s) in spots.iter().enumerate() {
-                local[iy * nx + ix] = pos.quantity * expiry_payoff_value(&pos.instrument, s);
+                local[iy * nx + ix] = pos.quantity() * pos.instrument().expiry_payoff(s);
             }
         }
     }
@@ -854,7 +671,7 @@ fn eval_position_time_surface(
     if need_vol_fd {
         let dvol = effective_vol_bump(pde_mkt.vol);
         let (dn, up, mid) = solve_instrument_vol_bumps(
-            &pos.instrument,
+            pos.instrument(),
             pde_mkt,
             spots,
             &live_times,
@@ -863,76 +680,35 @@ fn eval_position_time_surface(
             ws,
         )?;
         for (snap_idx, &iy) in live_indices.iter().enumerate() {
-            let srow = snap_idx * nx;
             let drow = iy * nx;
-            for ix in 0..nx {
-                let v = match metric {
-                    RiskMetric::Vega => (up.pv[srow + ix] - dn.pv[srow + ix]) / (2.0 * dvol),
-                    RiskMetric::Vanna => (up.delta[srow + ix] - dn.delta[srow + ix]) / (2.0 * dvol),
-                    RiskMetric::Volga => {
-                        let m = mid.as_ref().map_or(0.0, |mm| mm.pv[srow + ix]);
-                        (up.pv[srow + ix] - 2.0 * m + dn.pv[srow + ix]) / (dvol * dvol)
-                    }
-                    RiskMetric::Pv
-                    | RiskMetric::Delta
-                    | RiskMetric::Gamma
-                    | RiskMetric::Charm
-                    | RiskMetric::Theta => 0.0,
-                };
-                local[drow + ix] = pos.quantity * v;
-            }
+            accumulate_vol_metric(
+                &mut local[drow..drow + nx],
+                pos.quantity(),
+                metric,
+                VolBumpSnapshots {
+                    dn: &dn,
+                    up: &up,
+                    mid: mid.as_ref(),
+                    dvol,
+                },
+                snap_idx * nx,
+            );
         }
     } else {
         let snap_set =
-            solve_instrument_snapshots(&pos.instrument, pde_mkt, spots, &live_times, config, ws)?;
+            solve_instrument_snapshots(pos.instrument(), pde_mkt, spots, &live_times, config, ws)?;
         for (snap_idx, &iy) in live_indices.iter().enumerate() {
-            let srow = snap_idx * nx;
             let drow = iy * nx;
-            for ix in 0..nx {
-                let v = match metric {
-                    RiskMetric::Pv => snap_set.pv[srow + ix],
-                    RiskMetric::Delta => snap_set.delta[srow + ix],
-                    RiskMetric::Gamma => snap_set.gamma[srow + ix],
-                    RiskMetric::Charm => snap_set.charm[srow + ix],
-                    RiskMetric::Theta => snap_set.theta[srow + ix],
-                    RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
-                };
-                local[drow + ix] = pos.quantity * v;
-            }
+            accumulate_base_metric(
+                &mut local[drow..drow + nx],
+                pos.quantity(),
+                metric,
+                &snap_set,
+                snap_idx * nx,
+            );
         }
     }
     Ok(local)
-}
-
-fn build_surface(
-    metric: RiskMetric,
-    x_label: &'static str,
-    y_label: &'static str,
-    x_f64: &[f64],
-    y_f64: &[f64],
-    values: Vec<f32>,
-) -> RiskSurface {
-    let mut min_value = f32::INFINITY;
-    let mut max_value = f32::NEG_INFINITY;
-    for &v in &values {
-        if v < min_value {
-            min_value = v;
-        }
-        if v > max_value {
-            max_value = v;
-        }
-    }
-
-    RiskSurface {
-        metric,
-        x_label,
-        y_label,
-        x_axis: x_f64.iter().map(|&x| x as f32).collect(),
-        y_axis: y_f64.iter().map(|&y| y as f32).collect(),
-        values,
-        min_value,
-        max_value,
-    }
 }
 
 /// Canonical unhedged positions and Vega hedge instrument for the M3 stylized exotic issuer book:

@@ -223,16 +223,18 @@ impl BarrierMonitoring {
 }
 
 /// Validated barrier option contract.
+///
+/// All invariants (e.g. discrete observation times `<= maturity`) are enforced at construction.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarrierOption {
-    pub option_type: OptionType,
-    pub barrier_kind: BarrierKind,
-    pub strike: Strike,
-    pub barrier: BarrierLevel,
-    pub maturity: TimeToMaturity,
-    pub monitoring: BarrierMonitoring,
-    pub rebate: NonNegativeF64,
-    pub rebate_timing: RebateTiming,
+    option_type: OptionType,
+    barrier_kind: BarrierKind,
+    strike: Strike,
+    barrier: BarrierLevel,
+    maturity: TimeToMaturity,
+    monitoring: BarrierMonitoring,
+    rebate: NonNegativeF64,
+    rebate_timing: RebateTiming,
 }
 
 impl BarrierOption {
@@ -272,36 +274,58 @@ impl BarrierOption {
         })
     }
 
-    /// Advances valuation time by `dt` for a live (not-yet-knocked) barrier contract.
-    ///
-    /// Note: If a discrete barrier contract has no remaining observation dates left, it keeps an
-    /// empty-equivalent sentinel by converting to `Continuous`? No — for a *live* Knock-Out with no
-    /// remaining observation dates, it degenerates into a Vanilla; for a *live* Knock-In, it pays
-    /// only the rebate at expiry. That distinction is handled via `Option<BarrierMonitoring>` in
-    /// the solver via [`BarrierOption::advance_time_with_monitoring`].
-    #[must_use]
-    pub fn advance_time_with_monitoring(&self, dt: TimeAdvance) -> (Self, bool) {
-        let new_mat = self.maturity.advance(dt);
-        let (monitoring, has_remaining_obs) = match &self.monitoring {
-            BarrierMonitoring::Continuous => (BarrierMonitoring::Continuous, true),
-            BarrierMonitoring::Discrete(sched) => match sched.advance_time(dt) {
-                Some(rem) => (BarrierMonitoring::Discrete(rem), true),
-                None => (self.monitoring.clone(), false),
-            },
-        };
-        (
-            Self {
-                option_type: self.option_type,
-                barrier_kind: self.barrier_kind,
-                strike: self.strike,
-                barrier: self.barrier,
-                maturity: new_mat,
-                monitoring,
-                rebate: self.rebate,
-                rebate_timing: self.rebate_timing,
-            },
-            has_remaining_obs,
-        )
+    #[inline]
+    pub const fn option_type(&self) -> OptionType {
+        self.option_type
+    }
+
+    #[inline]
+    pub const fn barrier_kind(&self) -> BarrierKind {
+        self.barrier_kind
+    }
+
+    #[inline]
+    pub const fn strike(&self) -> Strike {
+        self.strike
+    }
+
+    #[inline]
+    pub const fn barrier(&self) -> BarrierLevel {
+        self.barrier
+    }
+
+    #[inline]
+    pub const fn maturity(&self) -> TimeToMaturity {
+        self.maturity
+    }
+
+    #[inline]
+    pub const fn monitoring(&self) -> &BarrierMonitoring {
+        &self.monitoring
+    }
+
+    #[inline]
+    pub const fn rebate(&self) -> NonNegativeF64 {
+        self.rebate
+    }
+
+    #[inline]
+    pub const fn rebate_timing(&self) -> RebateTiming {
+        self.rebate_timing
+    }
+
+    /// Returns `true` if the barrier is monitored at exact `maturity` (always `true` for
+    /// continuous monitoring; for discrete monitoring only when the final observation date
+    /// coincides with `maturity`).
+    #[inline]
+    pub fn is_monitored_at_expiry(&self) -> bool {
+        match &self.monitoring {
+            BarrierMonitoring::Continuous => true,
+            BarrierMonitoring::Discrete(sched) => sched
+                .as_slice()
+                .last()
+                .is_some_and(|&t| (t - self.maturity.years()).abs() <= TIME_TOL),
+        }
     }
 }
 
@@ -455,11 +479,11 @@ impl CouponSchedule {
 /// where `Put` is either a Vanilla Put (standard RC) or a Down-and-In Put (BRC).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReverseConvertible {
-    pub notional: PositiveF64,
-    pub strike: Strike,
-    pub maturity: TimeToMaturity,
-    pub coupons: CouponSchedule,
-    pub knock_in_barrier: Option<(BarrierLevel, BarrierMonitoring)>,
+    notional: PositiveF64,
+    strike: Strike,
+    maturity: TimeToMaturity,
+    coupons: CouponSchedule,
+    knock_in_barrier: Option<(BarrierLevel, BarrierMonitoring)>,
 }
 
 impl ReverseConvertible {
@@ -498,6 +522,33 @@ impl ReverseConvertible {
             coupons,
             knock_in_barrier,
         })
+    }
+
+    #[inline]
+    pub const fn notional(&self) -> PositiveF64 {
+        self.notional
+    }
+
+    #[inline]
+    pub const fn strike(&self) -> Strike {
+        self.strike
+    }
+
+    #[inline]
+    pub const fn maturity(&self) -> TimeToMaturity {
+        self.maturity
+    }
+
+    #[inline]
+    pub const fn coupons(&self) -> &CouponSchedule {
+        &self.coupons
+    }
+
+    #[inline]
+    pub fn knock_in_barrier(&self) -> Option<(BarrierLevel, &BarrierMonitoring)> {
+        self.knock_in_barrier
+            .as_ref()
+            .map(|(level, mon)| (*level, mon))
     }
 
     /// Standard Reverse Convertible with a single bullet coupon at maturity (`notional * rate * T`).
@@ -577,41 +628,52 @@ impl ReverseConvertible {
         }
     }
 
+    /// Sum of fixed coupons scheduled at exact `maturity` (within `TIME_TOL`).
+    #[inline]
+    pub fn final_coupon_amount(&self) -> f64 {
+        let mat = self.maturity.years();
+        self.coupons
+            .as_slice()
+            .iter()
+            .filter(|c| (c.time() - mat).abs() <= TIME_TOL)
+            .map(|c| c.amount())
+            .sum()
+    }
+
+    /// Deterministic PV and Theta of principal redemption + remaining fixed coupons at
+    /// calendar time `t_snap >= 0` under `discount_curve`.
+    #[inline]
+    pub(crate) fn bond_pv_theta_at(
+        &self,
+        discount_curve: &crate::market::YieldCurve,
+        t_snap: f64,
+    ) -> (f64, f64) {
+        let mat = self.maturity.years();
+        if t_snap >= mat - TIME_TOL {
+            return (self.notional.value() + self.final_coupon_amount(), 0.0);
+        }
+        let i0 = discount_curve.integral_raw(t_snap);
+        let r = discount_curve.forward_rate_raw(t_snap);
+        let mut pv = self.notional.value() * (-(discount_curve.integral_raw(mat) - i0)).exp();
+        for c in self.coupons.as_slice() {
+            if c.time() > t_snap + TIME_TOL {
+                pv += c.amount() * (-(discount_curve.integral_raw(c.time()) - i0)).exp();
+            }
+        }
+        (pv, r * pv)
+    }
+
     /// Exact analytical PV and Theta of the unconditional principal redemption + fixed coupons
     /// at valuation time `t_0 + time_advance`.
     ///
-    /// All spot/vol sensitivities are identically zero. At exact expiry (`rem_t == 0`), the
-    /// investor receives `notional` (plus any coupon scheduled exactly at `maturity`), with
-    /// zero remaining Theta.
+    /// All spot/vol sensitivities are identically zero. At or past expiry (`rem_t == 0`), the
+    /// frozen expiry redemption `notional + final_coupon` is returned with zero Theta so
+    /// multi-maturity `SpotVsTime` surfaces remain continuous across individual expiries.
     pub fn bond_and_coupon_greeks(&self, market: &MarketData, time_advance: TimeAdvance) -> Greeks {
-        let shift = time_advance.years();
-        let rem_t = (self.maturity.years() - shift).max(0.0);
-
-        if rem_t <= 0.0 {
-            // Note: once strictly past maturity (shift > maturity + tol), coupons/principal are
-            // already settled; at exact maturity (rem_t == 0), principal redeems.
-            return Greeks {
-                pv: self.notional.value(),
-                ..Greeks::ZERO
-            };
-        }
-
-        let shifted_curve = market.discount_curve.advance_time(time_advance);
-        let r0 = shifted_curve.forward_rate_raw(0.0);
-        let principal_pv = self.notional.value() * (-shifted_curve.integral_raw(rem_t)).exp();
-
-        let mut coupons_pv = 0.0;
-        for c in self.coupons.as_slice() {
-            let ct = c.time() - shift;
-            if ct > TIME_TOL {
-                coupons_pv += c.amount() * (-shifted_curve.integral_raw(ct)).exp();
-            }
-        }
-
-        let pv = principal_pv + coupons_pv;
+        let (pv, theta) = self.bond_pv_theta_at(&market.discount_curve, time_advance.years());
         Greeks {
             pv,
-            theta: r0 * pv,
+            theta,
             ..Greeks::ZERO
         }
     }
@@ -729,13 +791,221 @@ impl Instrument {
             }
         }
     }
+
+    /// Remaining maturity of this instrument.
+    #[inline]
+    pub const fn maturity(&self) -> TimeToMaturity {
+        match self {
+            Self::Vanilla { maturity, .. } | Self::Digital { maturity, .. } => *maturity,
+            Self::Barrier(bar) => bar.maturity,
+            Self::ReverseConvertible(rc) => rc.maturity,
+        }
+    }
+
+    /// Evaluates the exact terminal expiry payoff at `spot` (single source of truth across engines).
+    #[inline]
+    pub fn expiry_payoff(&self, spot: f64) -> f64 {
+        match self {
+            Self::Vanilla {
+                option_type: OptionType::Call,
+                strike,
+                ..
+            } => (spot - strike.value()).max(0.0),
+            Self::Vanilla {
+                option_type: OptionType::Put,
+                strike,
+                ..
+            } => (strike.value() - spot).max(0.0),
+            Self::Digital {
+                option_type: OptionType::Call,
+                strike,
+                ..
+            } => {
+                if spot > strike.value() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Digital {
+                option_type: OptionType::Put,
+                strike,
+                ..
+            } => {
+                if spot < strike.value() {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Self::Barrier(bar) => {
+                let knocked = bar.is_monitored_at_expiry()
+                    && if bar.barrier_kind.is_down() {
+                        spot <= bar.barrier.value()
+                    } else {
+                        spot >= bar.barrier.value()
+                    };
+                let vanilla = match bar.option_type {
+                    OptionType::Call => (spot - bar.strike.value()).max(0.0),
+                    OptionType::Put => (bar.strike.value() - spot).max(0.0),
+                };
+                if bar.barrier_kind.is_knock_out() {
+                    if knocked { bar.rebate.value() } else { vanilla }
+                } else if knocked {
+                    vanilla
+                } else {
+                    bar.rebate.value()
+                }
+            }
+            Self::ReverseConvertible(rc) => {
+                let put = (rc.strike.value() - spot).max(0.0);
+                let put_active = match &rc.knock_in_barrier {
+                    None => true,
+                    Some((bar, monitoring)) => {
+                        let monitored = match monitoring {
+                            BarrierMonitoring::Continuous => true,
+                            BarrierMonitoring::Discrete(sched) => sched
+                                .as_slice()
+                                .last()
+                                .is_some_and(|&t| (t - rc.maturity.years()).abs() <= TIME_TOL),
+                        };
+                        monitored && spot <= bar.value()
+                    }
+                };
+                let put_val = if put_active { put } else { 0.0 };
+                rc.notional.value() + rc.final_coupon_amount() - rc.put_ratio() * put_val
+            }
+        }
+    }
+
+    /// Advances a live (not-yet-knocked) instrument forward in valuation time by `dt`.
+    ///
+    /// Returns a strongly typed [`AdvancedInstrument`] without ever producing an invalid
+    /// intermediate contract (e.g. a discrete barrier with past observation dates).
+    #[must_use]
+    pub fn advance_time(&self, dt: TimeAdvance) -> AdvancedInstrument {
+        if dt.is_zero() {
+            return AdvancedInstrument::Live(self.clone());
+        }
+        match self {
+            Self::Vanilla {
+                option_type,
+                strike,
+                maturity,
+            } => advance_simple(*maturity, dt, |rem| Self::Vanilla {
+                option_type: *option_type,
+                strike: *strike,
+                maturity: rem,
+            }),
+            Self::Digital {
+                option_type,
+                strike,
+                maturity,
+            } => advance_simple(*maturity, dt, |rem| Self::Digital {
+                option_type: *option_type,
+                strike: *strike,
+                maturity: rem,
+            }),
+            Self::Barrier(bar) => advance_barrier(bar, dt),
+            Self::ReverseConvertible(rc) => advance_reverse_convertible(rc, dt),
+        }
+    }
+}
+
+fn advance_simple(
+    maturity: TimeToMaturity,
+    dt: TimeAdvance,
+    build: impl FnOnce(TimeToMaturity) -> Instrument,
+) -> AdvancedInstrument {
+    let rem = maturity.advance(dt);
+    if rem.years() <= TIME_TOL {
+        AdvancedInstrument::Expired
+    } else {
+        AdvancedInstrument::Live(build(rem))
+    }
+}
+
+fn advance_barrier(bar: &BarrierOption, dt: TimeAdvance) -> AdvancedInstrument {
+    let rem = bar.maturity.advance(dt);
+    if rem.years() <= TIME_TOL {
+        return AdvancedInstrument::Expired;
+    }
+    match bar.monitoring.advance_time(dt) {
+        Some(rem_mon) => AdvancedInstrument::Live(Instrument::Barrier(BarrierOption {
+            option_type: bar.option_type,
+            barrier_kind: bar.barrier_kind,
+            strike: bar.strike,
+            barrier: bar.barrier,
+            maturity: rem,
+            monitoring: rem_mon,
+            rebate: bar.rebate,
+            rebate_timing: bar.rebate_timing,
+        })),
+        None if bar.barrier_kind.is_knock_out() => AdvancedInstrument::Live(Instrument::Vanilla {
+            option_type: bar.option_type,
+            strike: bar.strike,
+            maturity: rem,
+        }),
+        None => AdvancedInstrument::CashAtExpiry {
+            amount: bar.rebate.value(),
+            maturity: rem.years(),
+        },
+    }
+}
+
+fn advance_reverse_convertible(rc: &ReverseConvertible, dt: TimeAdvance) -> AdvancedInstrument {
+    let rem = rc.maturity.advance(dt);
+    if rem.years() <= TIME_TOL {
+        return AdvancedInstrument::Expired;
+    }
+    let coupons = rc.coupons.advance_time(dt);
+    match &rc.knock_in_barrier {
+        None => AdvancedInstrument::Live(Instrument::ReverseConvertible(ReverseConvertible {
+            notional: rc.notional,
+            strike: rc.strike,
+            maturity: rem,
+            coupons,
+            knock_in_barrier: None,
+        })),
+        Some((barrier, mon)) => match mon.advance_time(dt) {
+            Some(rem_mon) => {
+                AdvancedInstrument::Live(Instrument::ReverseConvertible(ReverseConvertible {
+                    notional: rc.notional,
+                    strike: rc.strike,
+                    maturity: rem,
+                    coupons,
+                    knock_in_barrier: Some((*barrier, rem_mon)),
+                }))
+            }
+            None => AdvancedInstrument::RcBondOnly(ReverseConvertible {
+                notional: rc.notional,
+                strike: rc.strike,
+                maturity: rem,
+                coupons,
+                knock_in_barrier: None,
+            }),
+        },
+    }
+}
+
+/// Strongly typed outcome of advancing a live [`Instrument`] forward in valuation time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AdvancedInstrument {
+    /// Instrument remains live with reduced maturity and remaining monitoring/coupon schedules.
+    Live(Instrument),
+    /// Instrument has reached or passed maturity (`rem_t <= TIME_TOL`).
+    Expired,
+    /// Deterministic discounted cash payout at `maturity` (e.g. unhit discrete Knock-In rebate).
+    CashAtExpiry { amount: f64, maturity: f64 },
+    /// Reverse Convertible whose discrete Knock-In barrier expired unhit (pure bond + coupons).
+    RcBondOnly(ReverseConvertible),
 }
 
 /// Validated instrument position (`quantity > 0` long, `quantity < 0` short).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Position {
-    pub instrument: Instrument,
-    pub quantity: f64,
+    instrument: Instrument,
+    quantity: f64,
 }
 
 impl Position {
@@ -754,6 +1024,16 @@ impl Position {
             instrument,
             quantity,
         })
+    }
+
+    #[inline]
+    pub const fn instrument(&self) -> &Instrument {
+        &self.instrument
+    }
+
+    #[inline]
+    pub const fn quantity(&self) -> f64 {
+        self.quantity
     }
 }
 
@@ -880,14 +1160,12 @@ impl From<&PortfolioSoA> for Portfolio {
 
         let mut pf = Self::with_capacity(kinds.len());
         for i in 0..kinds.len() {
-            if let (Ok(strike), Ok(maturity)) =
-                (Strike::new(strikes[i]), TimeToMaturity::new(maturities[i]))
-            {
-                pf.push_position(Position {
-                    instrument: Instrument::from_analytic(kinds[i], strike, maturity),
-                    quantity: quantities[i],
-                });
-            }
+            let strike = Strike::from_validated_raw(strikes[i]);
+            let maturity = TimeToMaturity::from_validated_raw(maturities[i]);
+            pf.push_position(Position {
+                instrument: Instrument::from_analytic(kinds[i], strike, maturity),
+                quantity: quantities[i],
+            });
         }
         pf.underlying_shares = soa.underlying_shares();
         pf.cash = soa.cash();

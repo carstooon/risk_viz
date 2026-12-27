@@ -728,3 +728,127 @@ fn reference_exotic_issuer_portfolio_and_surfaces_are_consistent() {
     );
     assert!(center_sv.is_finite(), "SpotVsVol center PV must be finite");
 }
+
+#[test]
+fn spot_vs_vol_padded_frozen_grid_volga_matches_analytic_smoothly() {
+    // Regression test: padded SpotVsVol fast-path (dv_axis <= 0.015) must use a frozen spatial grid
+    // so second-order Volga differences have no moving-grid discretization spikes.
+    let mkt = MarketData::flat(
+        Spot::new(100.0).unwrap(),
+        Rate::new(0.03).unwrap(),
+        Volatility::new(0.20).unwrap(),
+    );
+    let mut pf = Portfolio::new();
+    pf.add_position(
+        Instrument::Vanilla {
+            option_type: OptionType::Call,
+            strike: Strike::new(100.0).unwrap(),
+            maturity: TimeToMaturity::new(1.0).unwrap(),
+        },
+        1.0,
+    )
+    .unwrap();
+    let soa = pf.try_to_soa().unwrap();
+
+    // 31 vol steps over [0.10, 0.40] => dv_axis = 0.01 <= 0.015 (triggers padded fast-path)
+    let axes = SurfaceAxes::SpotVsVol {
+        spot: PositiveAxis::new(80.0, 120.0, 9).unwrap(),
+        vol: PositiveAxis::new(0.10, 0.40, 31).unwrap(),
+        time_advance: TimeAdvance::ZERO,
+    };
+    let analytic = crate::surface::evaluate_analytic_surface(&soa, &mkt, &axes, RiskMetric::Volga);
+    let pde =
+        evaluate_pde_surface(&pf, &mkt, &axes, RiskMetric::Volga, PdeConfig::accurate()).unwrap();
+
+    // Check interior rows/columns against analytic BS Volga
+    for iy in 2..29 {
+        for ix in 1..8 {
+            let a = f64::from(analytic.get(ix, iy).unwrap());
+            let p = f64::from(pde.get(ix, iy).unwrap());
+            let rel = (p - a).abs() / a.abs().max(20.0);
+            assert!(
+                rel < 0.03,
+                "frozen-grid padded Volga mismatch at ({ix}, {iy}): pde={p:.4}, analytic={a:.4}, rel={rel:.3}"
+            );
+        }
+    }
+}
+
+#[test]
+fn discrete_barrier_with_observations_ending_before_maturity_does_not_knock_at_expiry() {
+    // Discrete Down-and-Out Call monitored ONLY at t = 0.25 and t = 0.50, maturing at T = 1.0.
+    // At t = 1.0 (not an observation date), spot <= barrier must NOT knock out the terminal payoff.
+    let mkt = MarketData::flat(
+        Spot::new(100.0).unwrap(),
+        Rate::new(0.03).unwrap(),
+        Volatility::new(0.20).unwrap(),
+    );
+    let obs = ObservationSchedule::new(vec![0.25, 0.50]).unwrap();
+    let bar = BarrierOption::new(
+        OptionType::Call,
+        BarrierKind::DownAndOut,
+        Strike::new(80.0).unwrap(),
+        BarrierLevel::new(90.0).unwrap(),
+        TimeToMaturity::new(1.0).unwrap(),
+        BarrierMonitoring::Discrete(obs),
+        NonNegativeF64::ZERO,
+        RebateTiming::AtExpiry,
+    )
+    .unwrap();
+    let mut pf = Portfolio::new();
+    pf.add_position(Instrument::Barrier(bar), 1.0).unwrap();
+
+    // Evaluate SpotVsTime including exact expiry t = 1.0 at S = 85 (below barrier 90, above strike 80)
+    let axes = SurfaceAxes::SpotVsTime {
+        spot: PositiveAxis::new(85.0, 105.0, 5).unwrap(),
+        time_advance: NonNegativeAxis::new(0.0, 1.0, 5).unwrap(),
+        vol: mkt.flat_vol,
+    };
+    let surf =
+        evaluate_pde_surface(&pf, &mkt, &axes, RiskMetric::Pv, PdeConfig::interactive()).unwrap();
+    // ix = 0 => S = 85.0, iy = 4 => t = 1.0 (expiry): call payoff = 85 - 80 = 5.0
+    let expiry_pv = surf.get(0, 4).unwrap();
+    assert!(
+        (expiry_pv - 5.0).abs() < 1e-4,
+        "discrete barrier without expiry observation was wrongly knocked at T: got {expiry_pv}, expected 5.0"
+    );
+}
+
+#[test]
+fn reverse_convertible_includes_final_coupon_at_exact_expiry() {
+    let mkt = reference_market().unwrap();
+    let rc = ReverseConvertible::standard(
+        PositiveF64::new(1000.0, "notional").unwrap(),
+        Strike::new(100.0).unwrap(),
+        TimeToMaturity::new(1.0).unwrap(),
+        NonNegativeF64::new(0.09, "coupon_rate").unwrap(),
+    )
+    .unwrap();
+
+    // Analytical bond + coupon at exact maturity T = 1.0 must include notional (1000) + coupon (90)
+    let g_exp = rc.bond_and_coupon_greeks(&mkt, TimeAdvance::new(1.0).unwrap());
+    assert!(
+        (g_exp.pv - 1090.0).abs() < 1e-12,
+        "expected 1090.0 at expiry, got {}",
+        g_exp.pv
+    );
+
+    // PDE portfolio at expiry S = 110 (OTM put) must also yield 1090.0
+    let mut pf = Portfolio::new();
+    pf.add_position(Instrument::ReverseConvertible(rc), 1.0)
+        .unwrap();
+    let mut mkt_high = mkt.clone();
+    mkt_high.spot = Spot::new(110.0).unwrap();
+    let g_pde = price_portfolio_pde(
+        &pf,
+        &mkt_high,
+        TimeAdvance::new(1.0).unwrap(),
+        PdeConfig::interactive(),
+    )
+    .unwrap();
+    assert!(
+        (g_pde.pv - 1090.0).abs() < 1e-9,
+        "expected PDE RC PV == 1090.0 at expiry, got {}",
+        g_pde.pv
+    );
+}

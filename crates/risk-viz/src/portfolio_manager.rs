@@ -5,10 +5,10 @@ use eframe::egui::{self, Color32, RichText};
 use risk_core::{
     AnalyticKind, BarrierKind, BarrierLevel, BarrierMonitoring, BarrierOption, DomainError, Greeks,
     Instrument, MarketData, NonNegativeF64, ObservationSchedule, OptionType, PdeConfig, Portfolio,
-    PositiveF64, RebateTiming, ReverseConvertible, Strike, TimeToMaturity, VegaHedgeInstrument,
-    reference_exotic_issuer_spec, reference_issuer_spec, solve_delta_hedge, solve_delta_hedge_pde,
-    solve_delta_vega_hedge, solve_delta_vega_hedge_pde, zero_pv_cash_offset,
-    zero_pv_cash_offset_pde,
+    PositiveF64, PricingEngine, RebateTiming, ReverseConvertible, Strike, TimeToMaturity,
+    VegaHedgeInstrument, reference_exotic_issuer_spec, reference_issuer_spec,
+    solve_delta_hedge_with_engine, solve_delta_vega_hedge_with_engine,
+    zero_pv_cash_offset_with_engine,
 };
 
 /// Active portfolio preset state shown as a badge in the side panel and manager.
@@ -112,38 +112,38 @@ impl EditableLeg {
                 maturity: maturity.years(),
             },
             Instrument::Barrier(bar) => {
-                let discrete_obs_count = match &bar.monitoring {
+                let discrete_obs_count = match bar.monitoring() {
                     BarrierMonitoring::Continuous => None,
                     BarrierMonitoring::Discrete(sched) => Some(sched.len()),
                 };
                 Self::Barrier {
-                    option_type: bar.option_type,
-                    barrier_kind: bar.barrier_kind,
+                    option_type: bar.option_type(),
+                    barrier_kind: bar.barrier_kind(),
                     quantity,
-                    strike: bar.strike.value(),
-                    barrier: bar.barrier.value(),
-                    maturity: bar.maturity.years(),
+                    strike: bar.strike().value(),
+                    barrier: bar.barrier().value(),
+                    maturity: bar.maturity().years(),
                     discrete_obs_count,
-                    rebate: bar.rebate.value(),
-                    rebate_timing: bar.rebate_timing,
+                    rebate: bar.rebate().value(),
+                    rebate_timing: bar.rebate_timing(),
                 }
             }
             Instrument::ReverseConvertible(rc) => {
-                let (knock_in_barrier, discrete_obs_count) = match &rc.knock_in_barrier {
+                let (knock_in_barrier, discrete_obs_count) = match rc.knock_in_barrier() {
                     None => (None, None),
                     Some((b, BarrierMonitoring::Continuous)) => (Some(b.value()), None),
                     Some((b, BarrierMonitoring::Discrete(sched))) => {
                         (Some(b.value()), Some(sched.len()))
                     }
                 };
-                let t_mat = rc.maturity.years().max(1e-9);
-                let total_coupons: f64 = rc.coupons.as_slice().iter().map(|c| c.amount()).sum();
-                let coupon_pct = (total_coupons / (rc.notional.value() * t_mat)) * 100.0;
+                let t_mat = rc.maturity().years().max(1e-9);
+                let total_coupons: f64 = rc.coupons().as_slice().iter().map(|c| c.amount()).sum();
+                let coupon_pct = (total_coupons / (rc.notional().value() * t_mat)) * 100.0;
                 Self::ReverseConvertible {
                     quantity,
-                    notional: rc.notional.value(),
-                    strike: rc.strike.value(),
-                    maturity: rc.maturity.years(),
+                    notional: rc.notional().value(),
+                    strike: rc.strike().value(),
+                    maturity: rc.maturity().years(),
                     coupon_pct,
                     knock_in_barrier,
                     discrete_obs_count,
@@ -319,38 +319,131 @@ fn build_monitoring(
     }
 }
 
+/// UI input form state for drafting a new instrument position.
+#[derive(Debug, Clone, Copy)]
+struct NewLegForm {
+    category: NewLegCategory,
+    option_type: OptionType,
+    barrier_kind: BarrierKind,
+    quantity: f64,
+    strike: f64,
+    barrier: f64,
+    maturity: f64,
+    discrete: bool,
+    obs_count: usize,
+    rebate: f64,
+    rebate_timing: RebateTiming,
+    rc_notional: f64,
+    rc_coupon_pct: f64,
+    rc_has_barrier: bool,
+}
+
+impl Default for NewLegForm {
+    fn default() -> Self {
+        Self {
+            category: NewLegCategory::Barrier,
+            option_type: OptionType::Call,
+            barrier_kind: BarrierKind::UpAndOut,
+            quantity: -5.0,
+            strike: 100.0,
+            barrier: 120.0,
+            maturity: 0.5,
+            discrete: false,
+            obs_count: 12,
+            rebate: 0.0,
+            rebate_timing: RebateTiming::AtExpiry,
+            rc_notional: 1000.0,
+            rc_coupon_pct: 9.0,
+            rc_has_barrier: true,
+        }
+    }
+}
+
+impl NewLegForm {
+    fn draft_leg(&self) -> EditableLeg {
+        match self.category {
+            NewLegCategory::Vanilla => EditableLeg::Vanilla {
+                option_type: self.option_type,
+                quantity: self.quantity,
+                strike: self.strike,
+                maturity: self.maturity,
+            },
+            NewLegCategory::Digital => EditableLeg::Digital {
+                option_type: self.option_type,
+                quantity: self.quantity,
+                strike: self.strike,
+                maturity: self.maturity,
+            },
+            NewLegCategory::Barrier => EditableLeg::Barrier {
+                option_type: self.option_type,
+                barrier_kind: self.barrier_kind,
+                quantity: self.quantity,
+                strike: self.strike,
+                barrier: self.barrier,
+                maturity: self.maturity,
+                discrete_obs_count: self.discrete.then_some(self.obs_count),
+                rebate: self.rebate,
+                rebate_timing: self.rebate_timing,
+            },
+            NewLegCategory::ReverseConvertible => EditableLeg::ReverseConvertible {
+                quantity: self.quantity,
+                notional: self.rc_notional,
+                strike: self.strike,
+                maturity: self.maturity,
+                coupon_pct: self.rc_coupon_pct,
+                knock_in_barrier: self.rc_has_barrier.then_some(self.barrier),
+                discrete_obs_count: self.discrete.then_some(self.obs_count),
+            },
+        }
+    }
+}
+
+/// UI input form state for selecting the Vega hedge instrument.
+#[derive(Debug, Clone, Copy)]
+struct HedgeForm {
+    kind: AnalyticKind,
+    strike: f64,
+    maturity: f64,
+}
+
+impl Default for HedgeForm {
+    fn default() -> Self {
+        Self {
+            kind: AnalyticKind::VanillaCall,
+            strike: 105.0,
+            maturity: 1.0,
+        }
+    }
+}
+
+impl HedgeForm {
+    fn set_from(&mut self, inst: VegaHedgeInstrument) {
+        self.kind = inst.kind;
+        self.strike = inst.strike.value();
+        self.maturity = inst.maturity.years();
+    }
+
+    fn to_instrument(self) -> Result<VegaHedgeInstrument, DomainError> {
+        Ok(VegaHedgeInstrument::new(
+            self.kind,
+            Strike::new(self.strike)?,
+            TimeToMaturity::new(self.maturity)?,
+        ))
+    }
+}
+
 /// Interactive portfolio editor state with separated user legs and auto-hedge legs.
 #[derive(Debug, Clone)]
 pub struct PortfolioManager {
     preset: PortfolioPreset,
     user_legs: Vec<EditableLeg>,
     manual_shares: f64,
-    auto_vega_hedge: Option<(AnalyticKind, f64, f64, f64)>, // (kind, qty, strike, maturity)
+    auto_vega_hedge: Option<(VegaHedgeInstrument, f64)>,
     auto_delta_shares: f64,
     zero_initial_pv: bool,
     auto_cash_offset: f64,
-
-    // New-leg input form
-    new_category: NewLegCategory,
-    new_option_type: OptionType,
-    new_barrier_kind: BarrierKind,
-    new_quantity: f64,
-    new_strike: f64,
-    new_barrier: f64,
-    new_maturity: f64,
-    new_discrete: bool,
-    new_obs_count: usize,
-    new_rebate: f64,
-    new_rebate_timing: RebateTiming,
-    new_rc_notional: f64,
-    new_rc_coupon_pct: f64,
-    new_rc_has_barrier: bool,
-
-    // Configurable Vega hedge instrument
-    hedge_kind: AnalyticKind,
-    hedge_strike: f64,
-    hedge_maturity: f64,
-
+    new_leg: NewLegForm,
+    hedge_form: HedgeForm,
     last_error: Option<String>,
 }
 
@@ -371,23 +464,8 @@ impl PortfolioManager {
             auto_delta_shares: 0.0,
             zero_initial_pv: true,
             auto_cash_offset: 0.0,
-            new_category: NewLegCategory::Barrier,
-            new_option_type: OptionType::Call,
-            new_barrier_kind: BarrierKind::UpAndOut,
-            new_quantity: -5.0,
-            new_strike: 100.0,
-            new_barrier: 120.0,
-            new_maturity: 0.5,
-            new_discrete: false,
-            new_obs_count: 12,
-            new_rebate: 0.0,
-            new_rebate_timing: RebateTiming::AtExpiry,
-            new_rc_notional: 1000.0,
-            new_rc_coupon_pct: 9.0,
-            new_rc_has_barrier: true,
-            hedge_kind: AnalyticKind::VanillaCall,
-            hedge_strike: 105.0,
-            hedge_maturity: 1.0,
+            new_leg: NewLegForm::default(),
+            hedge_form: HedgeForm::default(),
             last_error: None,
         };
         mgr.reset_to_exotic_reference(market, pde_config)?;
@@ -406,14 +484,12 @@ impl PortfolioManager {
         let (positions, vega_hedge) = reference_exotic_issuer_spec()?;
         self.user_legs = positions
             .iter()
-            .map(|p| EditableLeg::from_position(&p.instrument, p.quantity))
+            .map(|p| EditableLeg::from_position(p.instrument(), p.quantity()))
             .collect();
         self.manual_shares = 0.0;
         self.zero_initial_pv = true;
-        self.hedge_kind = vega_hedge.kind;
-        self.hedge_strike = vega_hedge.strike.value();
-        self.hedge_maturity = vega_hedge.maturity.years();
-        self.apply_delta_vega_hedge(market, true, pde_config)?;
+        self.hedge_form.set_from(vega_hedge);
+        self.apply_delta_vega_hedge(market, PricingEngine::Pde(pde_config))?;
         self.preset = PortfolioPreset::ExoticIssuer;
         self.last_error = None;
         Ok(())
@@ -426,23 +502,20 @@ impl PortfolioManager {
     pub fn reset_to_analytic_reference(
         &mut self,
         market: &MarketData,
-        use_pde: bool,
-        pde_config: PdeConfig,
+        engine: PricingEngine,
     ) -> Result<(), DomainError> {
         let (legs, vega_hedge) = reference_issuer_spec()?;
         self.user_legs = legs
             .into_iter()
             .map(|leg| {
-                let inst = Instrument::from_analytic(leg.kind, leg.strike, leg.maturity);
-                EditableLeg::from_position(&inst, leg.quantity)
+                let inst = Instrument::from_analytic(leg.kind(), leg.strike(), leg.maturity());
+                EditableLeg::from_position(&inst, leg.quantity())
             })
             .collect();
         self.manual_shares = 0.0;
         self.zero_initial_pv = true;
-        self.hedge_kind = vega_hedge.kind;
-        self.hedge_strike = vega_hedge.strike.value();
-        self.hedge_maturity = vega_hedge.maturity.years();
-        self.apply_delta_vega_hedge(market, use_pde, pde_config)?;
+        self.hedge_form.set_from(vega_hedge);
+        self.apply_delta_vega_hedge(market, engine)?;
         self.preset = PortfolioPreset::AnalyticRef;
         self.last_error = None;
         Ok(())
@@ -503,18 +576,13 @@ impl PortfolioManager {
     pub fn build_portfolio(
         &mut self,
         market: &MarketData,
-        use_pde: bool,
-        pde_config: PdeConfig,
+        engine: PricingEngine,
     ) -> Result<Portfolio, DomainError> {
         let mut pf = self.build_base_portfolio()?;
 
-        if let Some((kind, qty, strike, maturity)) = self.auto_vega_hedge {
+        if let Some((inst, qty)) = self.auto_vega_hedge {
             pf.add_position(
-                Instrument::from_analytic(
-                    kind,
-                    Strike::new(strike)?,
-                    TimeToMaturity::new(maturity)?,
-                ),
+                Instrument::from_analytic(inst.kind, inst.strike, inst.maturity),
                 qty,
             )?;
         }
@@ -523,13 +591,7 @@ impl PortfolioManager {
         }
 
         if self.zero_initial_pv {
-            let offset = if use_pde || pf.has_exotics() {
-                zero_pv_cash_offset_pde(&pf, market, pde_config)?
-            } else if let Some(soa) = pf.try_to_soa() {
-                zero_pv_cash_offset(&soa, market)
-            } else {
-                0.0
-            };
+            let offset = zero_pv_cash_offset_with_engine(&pf, market, engine)?;
             self.auto_cash_offset = offset;
             if offset != 0.0 {
                 pf.add_cash(offset)?;
@@ -543,33 +605,14 @@ impl PortfolioManager {
     fn apply_delta_vega_hedge(
         &mut self,
         market: &MarketData,
-        use_pde: bool,
-        pde_config: PdeConfig,
+        engine: PricingEngine,
     ) -> Result<(), DomainError> {
         let base = self.build_base_portfolio()?;
-        let inst = VegaHedgeInstrument::new(
-            self.hedge_kind,
-            Strike::new(self.hedge_strike)?,
-            TimeToMaturity::new(self.hedge_maturity)?,
-        );
-        let sol = if use_pde || base.has_exotics() {
-            solve_delta_vega_hedge_pde(&base, inst, market, pde_config)?
-        } else if let Some(soa) = base.try_to_soa() {
-            solve_delta_vega_hedge(&soa, inst, market)?
-        } else {
-            solve_delta_vega_hedge_pde(&base, inst, market, pde_config)?
-        };
+        let inst = self.hedge_form.to_instrument()?;
+        let sol = solve_delta_vega_hedge_with_engine(&base, inst, market, engine)?;
 
-        self.auto_vega_hedge = if sol.vega_hedge_qty.abs() > 1e-12 {
-            Some((
-                inst.kind,
-                sol.vega_hedge_qty,
-                inst.strike.value(),
-                inst.maturity.years(),
-            ))
-        } else {
-            None
-        };
+        self.auto_vega_hedge =
+            (sol.vega_hedge_qty.abs() > 1e-12).then_some((inst, sol.vega_hedge_qty));
         self.auto_delta_shares = if sol.delta_hedge_shares.abs() > 1e-12 {
             sol.delta_hedge_shares
         } else {
@@ -586,17 +629,10 @@ impl PortfolioManager {
     fn apply_delta_hedge(
         &mut self,
         market: &MarketData,
-        use_pde: bool,
-        pde_config: PdeConfig,
+        engine: PricingEngine,
     ) -> Result<(), DomainError> {
         let base = self.build_base_portfolio()?;
-        let sol = if use_pde || base.has_exotics() {
-            solve_delta_hedge_pde(&base, market, pde_config)?
-        } else if let Some(soa) = base.try_to_soa() {
-            solve_delta_hedge(&soa, market)
-        } else {
-            solve_delta_hedge_pde(&base, market, pde_config)?
-        };
+        let sol = solve_delta_hedge_with_engine(&base, market, engine)?;
 
         self.auto_vega_hedge = None;
         self.auto_delta_shares = if sol.delta_hedge_shares.abs() > 1e-12 {
@@ -619,7 +655,7 @@ impl PortfolioManager {
         open: &mut bool,
         market: &MarketData,
         current_greeks: Greeks,
-        use_pde: bool,
+        engine: PricingEngine,
         pde_config: PdeConfig,
     ) -> bool {
         let mut changed = false;
@@ -630,7 +666,7 @@ impl PortfolioManager {
             .default_width(540.0)
             .min_width(440.0)
             .show(ctx, |ui| {
-                changed |= self.draw_contents(ui, market, current_greeks, use_pde, pde_config);
+                changed |= self.draw_contents(ui, market, current_greeks, engine, pde_config);
             });
 
         changed
@@ -641,12 +677,12 @@ impl PortfolioManager {
         ui: &mut egui::Ui,
         market: &MarketData,
         current_greeks: Greeks,
-        use_pde: bool,
+        engine: PricingEngine,
         pde_config: PdeConfig,
     ) -> bool {
         let mut changed = false;
 
-        changed |= self.draw_preset_bar(ui, market, use_pde, pde_config);
+        changed |= self.draw_preset_bar(ui, market, engine, pde_config);
         ui.separator();
 
         changed |= self.draw_add_leg_form(ui);
@@ -657,7 +693,7 @@ impl PortfolioManager {
         ui.add_space(6.0);
         ui.separator();
 
-        changed |= self.draw_hedge_controls(ui, market, use_pde, pde_config);
+        changed |= self.draw_hedge_controls(ui, market, engine);
 
         if let Some(err) = &self.last_error {
             ui.add_space(4.0);
@@ -675,7 +711,7 @@ impl PortfolioManager {
         &mut self,
         ui: &mut egui::Ui,
         market: &MarketData,
-        use_pde: bool,
+        engine: PricingEngine,
         pde_config: PdeConfig,
     ) -> bool {
         let mut changed = false;
@@ -699,7 +735,7 @@ impl PortfolioManager {
                     changed = true;
                 }
                 if ui.button("Analytic Ref (M1)").clicked() {
-                    match self.reset_to_analytic_reference(market, use_pde, pde_config) {
+                    match self.reset_to_analytic_reference(market, engine) {
                         Ok(()) => changed = true,
                         Err(err) => self.last_error = Some(err.to_string()),
                     }
@@ -721,47 +757,47 @@ impl PortfolioManager {
 
         ui.horizontal_wrapped(|ui| {
             for cat in NewLegCategory::ALL {
-                ui.selectable_value(&mut self.new_category, cat, cat.label());
+                ui.selectable_value(&mut self.new_leg.category, cat, cat.label());
             }
         });
 
         ui.horizontal_wrapped(|ui| {
             ui.label("N:");
             ui.add(
-                egui::DragValue::new(&mut self.new_quantity)
+                egui::DragValue::new(&mut self.new_leg.quantity)
                     .speed(0.5)
                     .range(-10_000.0..=10_000.0)
                     .fixed_decimals(1),
             );
 
-            match self.new_category {
+            match self.new_leg.category {
                 NewLegCategory::Vanilla | NewLegCategory::Digital => {
-                    ui.selectable_value(&mut self.new_option_type, OptionType::Call, "Call");
-                    ui.selectable_value(&mut self.new_option_type, OptionType::Put, "Put");
+                    ui.selectable_value(&mut self.new_leg.option_type, OptionType::Call, "Call");
+                    ui.selectable_value(&mut self.new_leg.option_type, OptionType::Put, "Put");
                 }
                 NewLegCategory::Barrier => {
                     egui::ComboBox::from_id_salt("new_bar_kind")
-                        .selected_text(self.new_barrier_kind.short_label())
+                        .selected_text(self.new_leg.barrier_kind.short_label())
                         .width(64.0)
                         .show_ui(ui, |ui| {
                             for bk in BarrierKind::ALL {
-                                ui.selectable_value(&mut self.new_barrier_kind, bk, bk.label());
+                                ui.selectable_value(&mut self.new_leg.barrier_kind, bk, bk.label());
                             }
                         });
-                    ui.selectable_value(&mut self.new_option_type, OptionType::Call, "C");
-                    ui.selectable_value(&mut self.new_option_type, OptionType::Put, "P");
+                    ui.selectable_value(&mut self.new_leg.option_type, OptionType::Call, "C");
+                    ui.selectable_value(&mut self.new_leg.option_type, OptionType::Put, "P");
                 }
                 NewLegCategory::ReverseConvertible => {
                     ui.label("Nom:");
                     ui.add(
-                        egui::DragValue::new(&mut self.new_rc_notional)
+                        egui::DragValue::new(&mut self.new_leg.rc_notional)
                             .speed(10.0)
                             .range(10.0..=100_000.0)
                             .fixed_decimals(0),
                     );
                     ui.label("Cpn%:");
                     ui.add(
-                        egui::DragValue::new(&mut self.new_rc_coupon_pct)
+                        egui::DragValue::new(&mut self.new_leg.rc_coupon_pct)
                             .speed(0.2)
                             .range(0.0..=50.0)
                             .fixed_decimals(1),
@@ -771,7 +807,7 @@ impl PortfolioManager {
 
             ui.label("K:");
             ui.add(
-                egui::DragValue::new(&mut self.new_strike)
+                egui::DragValue::new(&mut self.new_leg.strike)
                     .speed(0.5)
                     .range(1.0..=1_000.0)
                     .fixed_decimals(1),
@@ -779,7 +815,7 @@ impl PortfolioManager {
 
             ui.label("T(y):");
             ui.add(
-                egui::DragValue::new(&mut self.new_maturity)
+                egui::DragValue::new(&mut self.new_leg.maturity)
                     .speed(0.05)
                     .range(0.02..=10.0)
                     .fixed_decimals(2),
@@ -788,14 +824,14 @@ impl PortfolioManager {
 
         // Second row for Barrier / BRC-specific parameters
         if matches!(
-            self.new_category,
+            self.new_leg.category,
             NewLegCategory::Barrier | NewLegCategory::ReverseConvertible
         ) {
             self.draw_add_leg_exotic_fields(ui);
         }
 
         if ui.button("+ Add Position").clicked() {
-            let new_leg = self.draft_new_leg();
+            let new_leg = self.new_leg.draft_leg();
             match new_leg.to_instrument() {
                 Ok(_) => {
                     self.user_legs.push(new_leg);
@@ -811,83 +847,46 @@ impl PortfolioManager {
 
     fn draw_add_leg_exotic_fields(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
-            if self.new_category == NewLegCategory::ReverseConvertible {
-                ui.checkbox(&mut self.new_rc_has_barrier, "KI Barrier:");
+            if self.new_leg.category == NewLegCategory::ReverseConvertible {
+                ui.checkbox(&mut self.new_leg.rc_has_barrier, "KI Barrier:");
             } else {
                 ui.label("Barrier:");
             }
-            if self.new_category == NewLegCategory::Barrier || self.new_rc_has_barrier {
+            if self.new_leg.category == NewLegCategory::Barrier || self.new_leg.rc_has_barrier {
                 ui.add(
-                    egui::DragValue::new(&mut self.new_barrier)
+                    egui::DragValue::new(&mut self.new_leg.barrier)
                         .speed(0.5)
                         .range(1.0..=1_000.0)
                         .fixed_decimals(1),
                 );
-                ui.checkbox(&mut self.new_discrete, "Discrete");
-                if self.new_discrete {
+                ui.checkbox(&mut self.new_leg.discrete, "Discrete");
+                if self.new_leg.discrete {
                     ui.add(
-                        egui::DragValue::new(&mut self.new_obs_count)
+                        egui::DragValue::new(&mut self.new_leg.obs_count)
                             .speed(1.0)
                             .range(1..=252)
                             .suffix(" obs"),
                     );
                 }
             }
-            if self.new_category == NewLegCategory::Barrier {
+            if self.new_leg.category == NewLegCategory::Barrier {
                 ui.label("Reb:");
                 ui.add(
-                    egui::DragValue::new(&mut self.new_rebate)
+                    egui::DragValue::new(&mut self.new_leg.rebate)
                         .speed(0.2)
                         .range(0.0..=500.0)
                         .fixed_decimals(1),
                 );
                 egui::ComboBox::from_id_salt("new_reb_timing")
-                    .selected_text(self.new_rebate_timing.label())
+                    .selected_text(self.new_leg.rebate_timing.label())
                     .width(80.0)
                     .show_ui(ui, |ui| {
                         for rt in RebateTiming::ALL {
-                            ui.selectable_value(&mut self.new_rebate_timing, rt, rt.label());
+                            ui.selectable_value(&mut self.new_leg.rebate_timing, rt, rt.label());
                         }
                     });
             }
         });
-    }
-
-    fn draft_new_leg(&self) -> EditableLeg {
-        match self.new_category {
-            NewLegCategory::Vanilla => EditableLeg::Vanilla {
-                option_type: self.new_option_type,
-                quantity: self.new_quantity,
-                strike: self.new_strike,
-                maturity: self.new_maturity,
-            },
-            NewLegCategory::Digital => EditableLeg::Digital {
-                option_type: self.new_option_type,
-                quantity: self.new_quantity,
-                strike: self.new_strike,
-                maturity: self.new_maturity,
-            },
-            NewLegCategory::Barrier => EditableLeg::Barrier {
-                option_type: self.new_option_type,
-                barrier_kind: self.new_barrier_kind,
-                quantity: self.new_quantity,
-                strike: self.new_strike,
-                barrier: self.new_barrier,
-                maturity: self.new_maturity,
-                discrete_obs_count: self.new_discrete.then_some(self.new_obs_count),
-                rebate: self.new_rebate,
-                rebate_timing: self.new_rebate_timing,
-            },
-            NewLegCategory::ReverseConvertible => EditableLeg::ReverseConvertible {
-                quantity: self.new_quantity,
-                notional: self.new_rc_notional,
-                strike: self.new_strike,
-                maturity: self.new_maturity,
-                coupon_pct: self.new_rc_coupon_pct,
-                knock_in_barrier: self.new_rc_has_barrier.then_some(self.new_barrier),
-                discrete_obs_count: self.new_discrete.then_some(self.new_obs_count),
-            },
-        }
     }
 
     fn draw_legs_table(&mut self, ui: &mut egui::Ui) -> bool {
@@ -971,34 +970,33 @@ impl PortfolioManager {
         &mut self,
         ui: &mut egui::Ui,
         market: &MarketData,
-        use_pde: bool,
-        pde_config: PdeConfig,
+        engine: PricingEngine,
     ) -> bool {
         let mut changed = false;
         ui.label(RichText::new("Auto-Hedge (Clean Re-Hedging)").strong());
         ui.horizontal_wrapped(|ui| {
             ui.label("Vega Hedge:");
             egui::ComboBox::from_id_salt("hedge_kind")
-                .selected_text(self.hedge_kind.label())
+                .selected_text(self.hedge_form.kind.label())
                 .width(105.0)
                 .show_ui(ui, |ui| {
                     for kind in [AnalyticKind::VanillaCall, AnalyticKind::VanillaPut] {
-                        ui.selectable_value(&mut self.hedge_kind, kind, kind.label());
+                        ui.selectable_value(&mut self.hedge_form.kind, kind, kind.label());
                     }
                 });
             ui.label("K:");
             ui.add(
-                egui::DragValue::new(&mut self.hedge_strike)
+                egui::DragValue::new(&mut self.hedge_form.strike)
                     .speed(0.5)
                     .range(1.0..=1_000.0)
                     .fixed_decimals(1),
             );
             if ui.small_button("ATM").clicked() {
-                self.hedge_strike = market.spot.value();
+                self.hedge_form.strike = market.spot.value();
             }
             ui.label("T(y):");
             ui.add(
-                egui::DragValue::new(&mut self.hedge_maturity)
+                egui::DragValue::new(&mut self.hedge_form.maturity)
                     .speed(0.05)
                     .range(0.05..=10.0)
                     .fixed_decimals(2),
@@ -1018,7 +1016,7 @@ impl PortfolioManager {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui.button("Delta / Vega Hedge").clicked() {
-                match self.apply_delta_vega_hedge(market, use_pde, pde_config) {
+                match self.apply_delta_vega_hedge(market, engine) {
                     Ok(()) => {
                         self.preset = PortfolioPreset::Custom;
                         self.last_error = None;
@@ -1028,7 +1026,7 @@ impl PortfolioManager {
                 }
             }
             if ui.button("Delta Hedge Only").clicked() {
-                match self.apply_delta_hedge(market, use_pde, pde_config) {
+                match self.apply_delta_hedge(market, engine) {
                     Ok(()) => {
                         self.preset = PortfolioPreset::Custom;
                         self.last_error = None;
@@ -1053,11 +1051,13 @@ impl PortfolioManager {
 
     fn draw_active_hedges(&self, ui: &mut egui::Ui) {
         let hedge_col = Color32::from_rgb(130, 200, 240);
-        if let Some((kind, qty, strike, maturity)) = self.auto_vega_hedge {
+        if let Some((inst, qty)) = self.auto_vega_hedge {
             ui.monospace(
                 RichText::new(format!(
-                    "Vega Hedge:  {qty:+.2}x {maturity:.2}Y K={strike:.1} {}",
-                    kind.label(),
+                    "Vega Hedge:  {qty:+.2}x {:.2}Y K={:.1} {}",
+                    inst.maturity.years(),
+                    inst.strike.value(),
+                    inst.kind.label(),
                 ))
                 .color(hedge_col),
             );

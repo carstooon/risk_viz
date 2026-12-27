@@ -1,7 +1,7 @@
 //! Non-uniform `sinh`-stretched spatial grids and event-aligned backward time grids
 //! with automatic Rannacher damping steps.
 
-use crate::DomainError;
+use crate::{DomainError, market::CashDividend};
 
 const KNOT_TOL: f64 = 1e-12;
 
@@ -12,17 +12,17 @@ const KNOT_TOL: f64 = 1e-12;
 /// smaller node counts than uniform grids.
 #[derive(Debug, Clone)]
 pub struct SpatialGrid {
-    pub nodes: Vec<f64>,
-    pub cell_left: Vec<f64>,
-    pub cell_right: Vec<f64>,
+    pub(crate) nodes: Vec<f64>,
+    pub(crate) cell_left: Vec<f64>,
+    pub(crate) cell_right: Vec<f64>,
     // Interior 3-point central weights for first derivative dV/dS
-    pub d1_minus: Vec<f64>,
-    pub d1_zero: Vec<f64>,
-    pub d1_plus: Vec<f64>,
+    pub(crate) d1_minus: Vec<f64>,
+    pub(crate) d1_zero: Vec<f64>,
+    pub(crate) d1_plus: Vec<f64>,
     // Interior 3-point central weights for second derivative d^2V/dS^2
-    pub d2_minus: Vec<f64>,
-    pub d2_zero: Vec<f64>,
-    pub d2_plus: Vec<f64>,
+    pub(crate) d2_minus: Vec<f64>,
+    pub(crate) d2_zero: Vec<f64>,
+    pub(crate) d2_plus: Vec<f64>,
 }
 
 impl SpatialGrid {
@@ -131,6 +131,11 @@ impl SpatialGrid {
             d2_zero,
             d2_plus,
         })
+    }
+
+    #[inline]
+    pub fn nodes(&self) -> &[f64] {
+        &self.nodes
     }
 
     #[inline]
@@ -268,7 +273,7 @@ impl TimeGrid {
     pub fn build(
         t_start: f64,
         maturity: f64,
-        dividends: &[(f64, f64)],
+        dividends: &[CashDividend],
         discrete_obs_times: &[f64],
         snapshot_times: &[f64],
         discretization: TimeDiscretization,
@@ -312,7 +317,7 @@ pub struct TimeDiscretization {
 fn collect_and_merge_knots(
     t_start: f64,
     maturity: f64,
-    dividends: &[(f64, f64)],
+    dividends: &[CashDividend],
     discrete_obs_times: &[f64],
     snapshot_times: &[f64],
 ) -> Vec<TimeKnot> {
@@ -329,7 +334,9 @@ fn collect_and_merge_knots(
         });
     }
 
-    for &(t, amt) in dividends {
+    for div in dividends {
+        let t = div.ex_time();
+        let amt = div.amount();
         if t >= t_start - KNOT_TOL && t <= maturity + KNOT_TOL {
             knots.push(TimeKnot {
                 time: t.clamp(t_start, maturity),
@@ -483,7 +490,10 @@ mod tests {
 
     #[test]
     fn time_grid_hits_events_and_places_rannacher_steps() {
-        let divs = [(0.25, 2.0), (0.75, 2.0)];
+        let divs = [
+            CashDividend::new(0.25, 2.0).unwrap(),
+            CashDividend::new(0.75, 2.0).unwrap(),
+        ];
         let obs = [0.50, 1.00];
         let snaps = [0.0, 0.25, 0.60, 1.0];
         let tg = TimeGrid::build(

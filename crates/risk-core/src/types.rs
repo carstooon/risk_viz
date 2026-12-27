@@ -84,6 +84,12 @@ impl Strike {
         PositiveF64::new(value, "strike").map(|v| Self(v.value()))
     }
 
+    /// Internal infallible constructor from an already-validated positive finite strike.
+    #[inline]
+    pub(crate) const fn from_validated_raw(value: f64) -> Self {
+        Self(value)
+    }
+
     #[inline]
     pub const fn value(self) -> f64 {
         self.0
@@ -150,6 +156,12 @@ impl TimeToMaturity {
     /// Returns an error if `years` is non-finite or `< 0.0`.
     pub fn new(years: f64) -> Result<Self, DomainError> {
         NonNegativeF64::new(years, "time_to_maturity").map(|v| Self(v.value()))
+    }
+
+    /// Internal infallible constructor from an already-validated non-negative finite tenor.
+    #[inline]
+    pub(crate) const fn from_validated_raw(years: f64) -> Self {
+        Self(years)
     }
 
     #[inline]
@@ -223,9 +235,12 @@ impl DiscountFactor {
     }
 
     /// Internal infallible constructor from a known-finite integral `I = integral_0^t r(u) du`.
+    ///
+    /// Clamps the exponent to `[-700, 700]` so extreme integrals can never violate the
+    /// strictly-positive finite invariant (`0 < P(0, t) < inf`).
     #[inline]
     pub(crate) fn from_integral(integral: f64) -> Self {
-        Self((-integral).exp())
+        Self((-integral).clamp(-700.0, 700.0).exp())
     }
 
     #[inline]
@@ -259,6 +274,41 @@ impl Rate {
     #[inline]
     pub(crate) const fn from_finite_raw(value: f64) -> Self {
         Self(value)
+    }
+
+    #[inline]
+    pub const fn value(self) -> f64 {
+        self.0
+    }
+}
+
+/// Strictly-greater-than-one multiplier (`> 1.0`) for [`crate::DividendPolicy::ProportionalTail`].
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct TailThreshold(f64);
+
+impl TailThreshold {
+    /// Standard 2x cash-dividend tail threshold (`S < 2 * D` switches smoothly to proportional).
+    pub const TWO: Self = Self(2.0);
+
+    /// Creates a validated tail threshold strictly greater than `1.0`.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::NotFinite`] or [`DomainError::OutOfRange`].
+    pub fn new(value: f64) -> Result<Self, DomainError> {
+        if !value.is_finite() {
+            return Err(DomainError::NotFinite {
+                name: "threshold_multiple",
+                value,
+            });
+        }
+        if value <= 1.0 {
+            return Err(DomainError::OutOfRange {
+                name: "threshold_multiple",
+                range: "(1.0, inf)",
+                value,
+            });
+        }
+        Ok(Self(value))
     }
 
     #[inline]

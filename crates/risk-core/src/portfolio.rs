@@ -178,10 +178,10 @@ impl AnalyticKind {
 /// Validated option leg specification (used for portfolio construction and reference presets).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OptionLeg {
-    pub kind: AnalyticKind,
-    pub strike: Strike,
-    pub maturity: TimeToMaturity,
-    pub quantity: f64,
+    kind: AnalyticKind,
+    strike: Strike,
+    maturity: TimeToMaturity,
+    quantity: f64,
 }
 
 impl OptionLeg {
@@ -207,6 +207,26 @@ impl OptionLeg {
             maturity,
             quantity,
         })
+    }
+
+    #[inline]
+    pub const fn kind(self) -> AnalyticKind {
+        self.kind
+    }
+
+    #[inline]
+    pub const fn strike(self) -> Strike {
+        self.strike
+    }
+
+    #[inline]
+    pub const fn maturity(self) -> TimeToMaturity {
+        self.maturity
+    }
+
+    #[inline]
+    pub const fn quantity(self) -> f64 {
+        self.quantity
     }
 }
 

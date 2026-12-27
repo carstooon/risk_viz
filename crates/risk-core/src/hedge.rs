@@ -1,7 +1,7 @@
-//! Pure analytical Delta and Vega hedging solvers for single-underlying portfolios.
+//! Delta and Vega hedging solvers for single-underlying portfolios (Analytic & 1D-PDE).
 //!
-//! All solvers operate on validated `PortfolioSoA` and `MarketData` values without mutating
-//! the input portfolio, so callers (such as a portfolio manager UI) can cleanly replace previous
+//! All solvers operate on validated portfolios and [`MarketData`] without mutating the input
+//! portfolio, so callers (such as a portfolio manager UI) can cleanly replace previous
 //! auto-hedge positions on re-hedging instead of accumulating stale hedge legs.
 
 use crate::{
@@ -10,8 +10,8 @@ use crate::{
     instrument::{Instrument, Portfolio},
     market::MarketData,
     pde::{PdeConfig, price_instrument_pde, price_portfolio_pde_at_market},
-    portfolio::{AnalyticKind, PortfolioSoA},
-    types::{Strike, TimeToMaturity},
+    portfolio::{AnalyticKind, Greeks, PortfolioSoA},
+    types::{Spot, Strike, TimeToMaturity},
 };
 
 const MIN_HEDGE_VEGA: f64 = 1e-12;
@@ -66,17 +66,58 @@ pub struct HedgeSolution {
     pub cash_offset: f64,
 }
 
-/// Computes the underlying share hedge and PV-zeroing cash offset for Delta neutrality at `market`.
-#[must_use]
-pub fn solve_delta_hedge(base_portfolio: &PortfolioSoA, market: &MarketData) -> HedgeSolution {
-    let g = price_portfolio_at_market(base_portfolio, market);
+/// Shared Delta-hedge algebra from pre-evaluated portfolio [`Greeks`].
+#[inline]
+fn solve_delta_from_greeks(g: Greeks, spot: Spot) -> HedgeSolution {
     let delta_hedge_shares = -g.delta;
-    let pv_after_delta = g.pv + delta_hedge_shares * market.spot.value();
+    let pv_after_delta = g.pv + delta_hedge_shares * spot.value();
     HedgeSolution {
         vega_hedge_qty: 0.0,
         delta_hedge_shares,
         cash_offset: -pv_after_delta,
     }
+}
+
+/// Shared Delta/Vega-hedge algebra from pre-evaluated base and hedge [`Greeks`].
+fn solve_delta_vega_from_greeks(
+    base: Greeks,
+    hedge: Greeks,
+    spot: Spot,
+) -> Result<HedgeSolution, DomainError> {
+    let vega_hedge_qty = if base.vega.abs() < MIN_HEDGE_VEGA {
+        0.0
+    } else if hedge.vega.abs() < MIN_HEDGE_VEGA {
+        return Err(DomainError::HedgeFailure {
+            reason: "selected Vega hedge instrument has near-zero Vega at reference market",
+        });
+    } else {
+        -base.vega / hedge.vega
+    };
+
+    if !vega_hedge_qty.is_finite() {
+        return Err(DomainError::HedgeFailure {
+            reason: "computed Vega hedge quantity is not finite",
+        });
+    }
+
+    let delta_after_vega = base.delta + vega_hedge_qty * hedge.delta;
+    let delta_hedge_shares = -delta_after_vega;
+    let pv_after_hedges = base.pv + vega_hedge_qty * hedge.pv + delta_hedge_shares * spot.value();
+
+    Ok(HedgeSolution {
+        vega_hedge_qty,
+        delta_hedge_shares,
+        cash_offset: -pv_after_hedges,
+    })
+}
+
+/// Computes the underlying share hedge and PV-zeroing cash offset for Delta neutrality at `market`.
+#[must_use]
+pub fn solve_delta_hedge(base_portfolio: &PortfolioSoA, market: &MarketData) -> HedgeSolution {
+    solve_delta_from_greeks(
+        price_portfolio_at_market(base_portfolio, market),
+        market.spot,
+    )
 }
 
 /// Computes the Vega hedge option quantity, residual Delta underlying shares, and PV-zeroing
@@ -98,33 +139,7 @@ pub fn solve_delta_vega_hedge(
         vega_instrument.maturity,
         market,
     );
-
-    let vega_hedge_qty = if base.vega.abs() < MIN_HEDGE_VEGA {
-        0.0
-    } else if hedge.vega.abs() < MIN_HEDGE_VEGA {
-        return Err(DomainError::HedgeFailure {
-            reason: "selected Vega hedge instrument has near-zero Vega at reference market",
-        });
-    } else {
-        -base.vega / hedge.vega
-    };
-
-    if !vega_hedge_qty.is_finite() {
-        return Err(DomainError::HedgeFailure {
-            reason: "computed Vega hedge quantity is not finite",
-        });
-    }
-
-    let delta_after_vega = base.delta + vega_hedge_qty * hedge.delta;
-    let delta_hedge_shares = -delta_after_vega;
-    let pv_after_hedges =
-        base.pv + vega_hedge_qty * hedge.pv + delta_hedge_shares * market.spot.value();
-
-    Ok(HedgeSolution {
-        vega_hedge_qty,
-        delta_hedge_shares,
-        cash_offset: -pv_after_hedges,
-    })
+    solve_delta_vega_from_greeks(base, hedge, market.spot)
 }
 
 /// Applies a [`HedgeSolution`] to a copy of `base_portfolio`.
@@ -184,13 +199,7 @@ pub fn solve_delta_hedge_pde(
     config: PdeConfig,
 ) -> Result<HedgeSolution, DomainError> {
     let g = price_portfolio_pde_at_market(base_portfolio, market, config)?;
-    let delta_hedge_shares = -g.delta;
-    let pv_after_delta = g.pv + delta_hedge_shares * market.spot.value();
-    Ok(HedgeSolution {
-        vega_hedge_qty: 0.0,
-        delta_hedge_shares,
-        cash_offset: -pv_after_delta,
-    })
+    Ok(solve_delta_from_greeks(g, market.spot))
 }
 
 /// Computes the Vega hedge option quantity, residual Delta underlying shares, and PV-zeroing
@@ -212,33 +221,7 @@ pub fn solve_delta_vega_hedge_pde(
         vega_instrument.maturity,
     );
     let hedge = price_instrument_pde(&hedge_inst, market, config)?;
-
-    let vega_hedge_qty = if base.vega.abs() < MIN_HEDGE_VEGA {
-        0.0
-    } else if hedge.vega.abs() < MIN_HEDGE_VEGA {
-        return Err(DomainError::HedgeFailure {
-            reason: "selected Vega hedge instrument has near-zero Vega at reference market",
-        });
-    } else {
-        -base.vega / hedge.vega
-    };
-
-    if !vega_hedge_qty.is_finite() {
-        return Err(DomainError::HedgeFailure {
-            reason: "computed Vega hedge quantity is not finite",
-        });
-    }
-
-    let delta_after_vega = base.delta + vega_hedge_qty * hedge.delta;
-    let delta_hedge_shares = -delta_after_vega;
-    let pv_after_hedges =
-        base.pv + vega_hedge_qty * hedge.pv + delta_hedge_shares * market.spot.value();
-
-    Ok(HedgeSolution {
-        vega_hedge_qty,
-        delta_hedge_shares,
-        cash_offset: -pv_after_hedges,
-    })
+    solve_delta_vega_from_greeks(base, hedge, market.spot)
 }
 
 /// Applies a [`HedgeSolution`] to a copy of a unified [`Portfolio`].

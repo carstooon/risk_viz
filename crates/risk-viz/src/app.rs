@@ -3,25 +3,26 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Sense, Vec2};
 use eframe::egui_wgpu;
-use glam::Vec3;
 use risk_core::{
-    DividendPolicy, Greeks, MarketData, NonNegativeAxis, PdeConfig, Portfolio, PositiveAxis, Rate,
-    RiskMetric, RiskSurface, SurfaceAxes, TimeAdvance, Volatility, evaluate_analytic_surface,
-    evaluate_pde_surface, price_portfolio_at_market, price_portfolio_pde_at_market,
-    reference_market,
+    DividendPolicy, Greeks, MarketData, NonNegativeAxis, PdeConfig, Portfolio, PositiveAxis,
+    PricingEngine as CorePricingEngine, Rate, RiskMetric, RiskSurface, SurfaceAxes, TimeAdvance,
+    Volatility, evaluate_surface, price_portfolio_with_engine, reference_market,
 };
 
 use crate::camera::OrbitCamera;
-use crate::colormap::{diverging_rgb, to_color32};
 use crate::mesh::{MeshOptions, SurfaceMesh, build_surface_mesh};
+use crate::overlay::{
+    AxisMode, OverlayContext, draw_3d_axis_labels, draw_colorbar, draw_start_point_marker,
+    draw_viewport_overlay,
+};
 use crate::portfolio_manager::{PortfolioManager, PortfolioPreset};
 use crate::renderer::{CameraUniform, SurfacePaintCallback};
 
-/// Pricing engine selection (`PDE` supports all M3 exotics & exact cash dividends).
+/// UI engine selection (`PDE` supports all M3 exotics & exact cash dividends).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PricingEngine {
+enum EngineChoice {
     Pde,
     Analytic,
 }
@@ -44,24 +45,15 @@ impl DividendTailMode {
     fn to_policy(self) -> DividendPolicy {
         match self {
             Self::FlooredCash => DividendPolicy::FlooredCash,
-            Self::ProportionalTail => DividendPolicy::ProportionalTail {
-                threshold_multiple: 2.0,
-            },
+            Self::ProportionalTail => DividendPolicy::proportional_tail_default(),
         }
     }
-}
-
-/// Interactive axis layout mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AxisMode {
-    SpotVsVol,
-    SpotVsTime,
 }
 
 /// Scenario parameters whose changes require re-evaluating the `risk-core` surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ComputeParams {
-    engine: PricingEngine,
+    engine: EngineChoice,
     pde_quality: PdeQuality,
     dividend_tail: DividendTailMode,
     metric: RiskMetric,
@@ -85,12 +77,20 @@ impl ComputeParams {
         };
         base.with_dividend_policy(self.dividend_tail.to_policy())
     }
+
+    fn core_engine(self, force_pde: bool) -> CorePricingEngine {
+        if force_pde || self.engine == EngineChoice::Pde {
+            CorePricingEngine::Pde(self.pde_config())
+        } else {
+            CorePricingEngine::Analytic
+        }
+    }
 }
 
 impl Default for ComputeParams {
     fn default() -> Self {
         Self {
-            engine: PricingEngine::Pde,
+            engine: EngineChoice::Pde,
             pde_quality: PdeQuality::Interactive,
             dividend_tail: DividendTailMode::FlooredCash,
             metric: RiskMetric::Gamma,
@@ -171,16 +171,18 @@ impl RiskVizApp {
         let compute = ComputeParams::default();
         let display = DisplayOptions::default();
         let pde_cfg = compute.pde_config();
+        let engine = CorePricingEngine::Pde(pde_cfg);
         let mut portfolio_manager = PortfolioManager::from_exotic_reference(&base_market, pde_cfg)
             .map_err(|e| e.to_string())?;
         let portfolio = portfolio_manager
-            .build_portfolio(&base_market, true, pde_cfg)
+            .build_portfolio(&base_market, engine)
             .map_err(|e| e.to_string())?;
-        let start_greeks = price_portfolio_pde_at_market(&portfolio, &base_market, pde_cfg)
-            .map_err(|e| e.to_string())?;
+        let start_greeks =
+            price_portfolio_with_engine(&portfolio, &base_market, TimeAdvance::ZERO, engine)
+                .map_err(|e| e.to_string())?;
 
-        let (surface, compute_ms) =
-            compute_surface(&portfolio, &base_market, compute).map_err(|e| e.to_string())?;
+        let (surface, compute_ms) = compute_surface(&portfolio, &base_market, compute, engine)
+            .map_err(|e| e.to_string())?;
         let mesh_t0 = Instant::now();
         let mesh = Arc::new(build_surface_mesh(&surface, display.mesh_options));
         let mesh_ms = mesh_t0.elapsed().as_secs_f64() * 1e3;
@@ -208,35 +210,55 @@ impl RiskVizApp {
     }
 
     fn effective_use_pde(&self) -> bool {
-        self.compute.engine == PricingEngine::Pde || self.portfolio_manager.has_exotics()
+        self.compute.engine == EngineChoice::Pde || self.portfolio_manager.has_exotics()
+    }
+
+    fn core_engine(&self) -> CorePricingEngine {
+        self.compute
+            .core_engine(self.portfolio_manager.has_exotics())
+    }
+
+    fn effective_market(&self) -> Result<MarketData, risk_core::DomainError> {
+        let mut market = self.base_market.clone();
+        if self.compute.rate_shift_bps.abs() > 1e-9 {
+            let shift = Rate::new(self.compute.rate_shift_bps * 1e-4)?;
+            market.discount_curve = market.discount_curve.parallel_shift(shift)?;
+        }
+        Ok(market)
+    }
+
+    fn recompute_start_greeks(&mut self) {
+        let market = match self.effective_market() {
+            Ok(m) => m,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                return;
+            }
+        };
+        match price_portfolio_with_engine(
+            &self.portfolio,
+            &market,
+            TimeAdvance::ZERO,
+            self.core_engine(),
+        ) {
+            Ok(g) => self.start_greeks = g,
+            Err(err) => self.last_error = Some(err.to_string()),
+        }
     }
 
     fn rebuild_portfolio_and_surface(&mut self) {
         if self.portfolio_manager.has_exotics() {
-            self.compute.engine = PricingEngine::Pde;
+            self.compute.engine = EngineChoice::Pde;
         }
-        let use_pde = self.effective_use_pde();
-        let pde_cfg = self.compute.pde_config();
+        let engine = self.core_engine();
         match self
             .portfolio_manager
-            .build_portfolio(&self.base_market, use_pde, pde_cfg)
+            .build_portfolio(&self.base_market, engine)
         {
             Ok(portfolio) => {
-                let greeks_res = if use_pde || portfolio.has_exotics() {
-                    price_portfolio_pde_at_market(&portfolio, &self.base_market, pde_cfg)
-                } else if let Some(soa) = portfolio.try_to_soa() {
-                    Ok(price_portfolio_at_market(&soa, &self.base_market))
-                } else {
-                    price_portfolio_pde_at_market(&portfolio, &self.base_market, pde_cfg)
-                };
-                match greeks_res {
-                    Ok(g) => {
-                        self.start_greeks = g;
-                        self.portfolio = portfolio;
-                        self.recompute_surface();
-                    }
-                    Err(err) => self.last_error = Some(err.to_string()),
-                }
+                self.portfolio = portfolio;
+                self.recompute_start_greeks();
+                self.recompute_surface();
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -245,7 +267,14 @@ impl RiskVizApp {
     }
 
     fn recompute_surface(&mut self) {
-        match compute_surface(&self.portfolio, &self.base_market, self.compute) {
+        let market = match self.effective_market() {
+            Ok(m) => m,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                return;
+            }
+        };
+        match compute_surface(&self.portfolio, &market, self.compute, self.core_engine()) {
             Ok((surface, compute_ms)) => {
                 self.surface = surface;
                 self.last_compute_ms = compute_ms;
@@ -308,22 +337,12 @@ impl RiskVizApp {
         });
 
         if self.compute != prev_compute {
-            let pde_changed = self.compute.pde_quality != prev_compute.pde_quality
+            let greeks_changed = self.compute.pde_quality != prev_compute.pde_quality
                 || self.compute.dividend_tail != prev_compute.dividend_tail
-                || self.compute.engine != prev_compute.engine;
-            if pde_changed {
-                let pde_cfg = self.compute.pde_config();
-                let use_pde = self.effective_use_pde();
-                let greeks_res = if use_pde || self.portfolio.has_exotics() {
-                    price_portfolio_pde_at_market(&self.portfolio, &self.base_market, pde_cfg)
-                } else if let Some(soa) = self.portfolio.try_to_soa() {
-                    Ok(price_portfolio_at_market(&soa, &self.base_market))
-                } else {
-                    price_portfolio_pde_at_market(&self.portfolio, &self.base_market, pde_cfg)
-                };
-                if let Ok(g) = greeks_res {
-                    self.start_greeks = g;
-                }
+                || self.compute.engine != prev_compute.engine
+                || (self.compute.rate_shift_bps - prev_compute.rate_shift_bps).abs() > 1e-9;
+            if greeks_changed {
+                self.recompute_start_greeks();
             }
             self.recompute_surface();
         } else if self.display.mesh_options != prev_mesh_options {
@@ -335,11 +354,11 @@ impl RiskVizApp {
         ui.label(egui::RichText::new("Pricing Engine").strong());
         let has_exotics = self.portfolio_manager.has_exotics();
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.compute.engine, PricingEngine::Pde, "PDE 1D");
+            ui.selectable_value(&mut self.compute.engine, EngineChoice::Pde, "PDE 1D");
             ui.add_enabled_ui(!has_exotics, |ui| {
                 ui.selectable_value(
                     &mut self.compute.engine,
-                    PricingEngine::Analytic,
+                    EngineChoice::Analytic,
                     "Analytic BS",
                 )
                 .on_disabled_hover_text(
@@ -500,23 +519,52 @@ impl RiskVizApp {
                 ui.selectable_value(&mut self.time_play_speed, spd, format!("{spd:.2}x"));
             }
         });
+        let presets = self.time_travel_presets();
         ui.horizontal_wrapped(|ui| {
-            for (label, dt) in [
-                ("t=0", 0.0),
-                ("Pre-D1", 0.24),
-                ("Post-D1", 0.26),
-                ("Pin-6M", 0.49),
-                ("Post-6M", 0.51),
-                ("Pre-D2", 0.74),
-                ("Post-D2", 0.76),
-                ("Near-1Y", 0.98),
-            ] {
+            for (label, dt) in presets {
                 if ui.small_button(label).clicked() {
                     self.playing_time = false;
                     self.compute.time_advance = dt;
                 }
             }
         });
+    }
+
+    /// Derives time-travel jump buttons dynamically from the market dividend schedule
+    /// and portfolio maturities so custom portfolios always show relevant event dates.
+    fn time_travel_presets(&self) -> Vec<(String, f64)> {
+        let mut events: Vec<(f64, String)> = vec![(0.0, "t=0".to_owned())];
+
+        for (idx, div) in self.base_market.dividends.as_slice().iter().enumerate() {
+            let t = div.ex_time();
+            if t > 0.02 && t < 0.98 {
+                let n = idx + 1;
+                events.push(((t - 0.01).max(0.0), format!("Pre-D{n}")));
+                events.push(((t + 0.01).min(0.99), format!("Post-D{n}")));
+            }
+        }
+
+        let mut maturities: Vec<f64> = self
+            .portfolio
+            .positions()
+            .iter()
+            .map(|p| p.instrument().maturity().years())
+            .filter(|&t| t > 0.02 && t <= 1.05)
+            .collect();
+        maturities.sort_by(f64::total_cmp);
+        maturities.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+
+        for t in maturities {
+            if t < 0.98 {
+                events.push(((t - 0.01).max(0.0), format!("Pin-{t:.2}y")));
+                events.push(((t + 0.01).min(0.99), format!("Post-{t:.2}y")));
+            } else {
+                events.push((0.98, format!("Near-{t:.1}y")));
+            }
+        }
+
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        events.into_iter().map(|(t, label)| (label, t)).collect()
     }
 
     fn draw_display_controls(&mut self, ui: &mut egui::Ui) {
@@ -646,429 +694,21 @@ impl RiskVizApp {
         ui.painter()
             .add(egui_wgpu::Callback::new_paint_callback(rect, callback));
 
-        if self.display.show_ref_grid {
-            draw_3d_axis_labels(
-                ui,
-                rect,
-                &self.camera,
-                &self.surface,
-                self.compute.axis_mode,
-                self.display.mesh_options.height_scale,
-                self.mesh.display_scale_abs,
-            );
-        }
-        draw_start_point_marker(
-            ui,
+        let overlay_ctx = OverlayContext {
             rect,
-            &self.camera,
-            &self.surface,
-            &self.base_market,
-            self.compute.axis_mode,
-            self.display.mesh_options.height_scale,
-            self.mesh.display_scale_abs,
-        );
+            camera: &self.camera,
+            surface: &self.surface,
+            axis_mode: self.compute.axis_mode,
+            height_scale: self.display.mesh_options.height_scale,
+            scale_abs: self.mesh.display_scale_abs,
+        };
+        if self.display.show_ref_grid {
+            draw_3d_axis_labels(ui, &overlay_ctx);
+        }
+        draw_start_point_marker(ui, &overlay_ctx, &self.base_market);
         draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale_abs);
     }
-}
 
-impl eframe::App for RiskVizApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let now = Instant::now();
-        let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1e3;
-        self.last_frame_instant = now;
-        if dt_ms > 0.0 && dt_ms < 500.0 {
-            self.smoothed_frame_ms = 0.90 * self.smoothed_frame_ms + 0.10 * dt_ms;
-        }
-
-        // Animated time-travel scrubbing in SpotVsVol mode
-        if self.playing_time && self.compute.axis_mode == AxisMode::SpotVsVol {
-            let dt_yr = (dt_ms.clamp(0.0, 100.0) * 1e-3) * self.time_play_speed;
-            if dt_yr > 0.0 {
-                let next_t = self.compute.time_advance + dt_yr;
-                if next_t >= 0.99 {
-                    self.compute.time_advance = 0.99;
-                    self.playing_time = false;
-                } else {
-                    self.compute.time_advance = next_t;
-                }
-                self.recompute_surface();
-            }
-            ui.ctx().request_repaint();
-        }
-
-        egui::Panel::left("controls_panel")
-            .resizable(true)
-            .default_size(275.0)
-            .min_size(230.0)
-            .show(ui, |ui| {
-                self.draw_side_panel(ui);
-            });
-
-        egui::Panel::bottom("hud_panel")
-            .resizable(false)
-            .show(ui, |ui| {
-                self.draw_bottom_hud(ui);
-            });
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ui, |ui| {
-                self.draw_viewport(ui);
-            });
-
-        let use_pde = self.effective_use_pde();
-        let pde_cfg = self.compute.pde_config();
-        if self.portfolio_manager.show_window(
-            ui.ctx(),
-            &mut self.show_portfolio_manager,
-            &self.base_market,
-            self.start_greeks,
-            use_pde,
-            pde_cfg,
-        ) {
-            self.rebuild_portfolio_and_surface();
-        }
-    }
-}
-
-fn compute_surface(
-    portfolio: &Portfolio,
-    base_market: &MarketData,
-    params: ComputeParams,
-) -> Result<(RiskSurface, f64), risk_core::DomainError> {
-    let mut market = base_market.clone();
-    if params.rate_shift_bps.abs() > 1e-9 {
-        let shift = Rate::new(params.rate_shift_bps * 1e-4)?;
-        market.discount_curve = market.discount_curve.parallel_shift(shift)?;
-    }
-
-    let spot = PositiveAxis::new(params.spot_min, params.spot_max, params.grid_steps)?;
-    let axes = match params.axis_mode {
-        AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
-            spot,
-            vol: PositiveAxis::new(
-                params.vol_min_pct * 0.01,
-                params.vol_max_pct * 0.01,
-                params.grid_steps,
-            )?,
-            time_advance: TimeAdvance::new(params.time_advance)?,
-        },
-        AxisMode::SpotVsTime => SurfaceAxes::SpotVsTime {
-            spot,
-            time_advance: NonNegativeAxis::new(0.0, params.time_max, params.grid_steps)?,
-            vol: Volatility::new(params.fixed_vol_pct * 0.01)?,
-        },
-    };
-
-    let t0 = Instant::now();
-    let surface = if params.engine == PricingEngine::Pde || portfolio.has_exotics() {
-        evaluate_pde_surface(
-            portfolio,
-            &market,
-            &axes,
-            params.metric,
-            params.pde_config(),
-        )?
-    } else if let Some(soa) = portfolio.try_to_soa() {
-        evaluate_analytic_surface(&soa, &market, &axes, params.metric)
-    } else {
-        evaluate_pde_surface(
-            portfolio,
-            &market,
-            &axes,
-            params.metric,
-            params.pde_config(),
-        )?
-    };
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
-    Ok((surface, elapsed_ms))
-}
-
-fn draw_colorbar(ui: &mut egui::Ui, size: Vec2) {
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let painter = ui.painter();
-    let segments = 32;
-    let seg_w = rect.width() / segments as f32;
-    for i in 0..segments {
-        let t = -1.0 + 2.0 * (i as f32 + 0.5) / segments as f32;
-        let x0 = rect.left() + i as f32 * seg_w;
-        let seg_rect = Rect::from_min_max(
-            egui::pos2(x0, rect.top()),
-            egui::pos2(x0 + seg_w + 0.5, rect.bottom()),
-        );
-        painter.rect_filled(seg_rect, CornerRadius::ZERO, to_color32(diverging_rgb(t)));
-    }
-    // Center tick at 0
-    let cx = rect.center().x;
-    painter.line_segment(
-        [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
-        Stroke::new(1.5, Color32::from_rgb(18, 22, 30)),
-    );
-    painter.rect_stroke(
-        rect,
-        CornerRadius::ZERO,
-        Stroke::new(1.0, Color32::from_gray(95)),
-        egui::StrokeKind::Inside,
-    );
-}
-
-fn draw_viewport_overlay(ui: &egui::Ui, rect: Rect, surface: &RiskSurface, scale_abs: f32) {
-    let painter = ui.painter();
-    let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
-    let x_max = surface.x_axis.last().copied().unwrap_or(0.0);
-    let y_min = surface.y_axis.first().copied().unwrap_or(0.0);
-    let y_max = surface.y_axis.last().copied().unwrap_or(0.0);
-
-    let font = egui::FontId::monospace(12.0);
-    let pad = 12.0;
-
-    painter.text(
-        egui::pos2(rect.left() + pad, rect.top() + pad),
-        egui::Align2::LEFT_TOP,
-        format!("X: {} [{x_min:.1} .. {x_max:.1}]", surface.x_label),
-        font.clone(),
-        Color32::from_rgb(242, 118, 108),
-    );
-    painter.text(
-        egui::pos2(rect.left() + pad, rect.top() + pad + 16.0),
-        egui::Align2::LEFT_TOP,
-        format!("Z: {} [{y_min:.2} .. {y_max:.2}]", surface.y_label),
-        font.clone(),
-        Color32::from_rgb(88, 214, 202),
-    );
-    painter.text(
-        egui::pos2(rect.left() + pad, rect.top() + pad + 32.0),
-        egui::Align2::LEFT_TOP,
-        format!("Y: {} [±{scale_abs:.3}]", surface.metric.label()),
-        font.clone(),
-        Color32::from_rgb(242, 210, 96),
-    );
-
-    painter.text(
-        egui::pos2(rect.right() - pad, rect.bottom() - pad),
-        egui::Align2::RIGHT_BOTTOM,
-        "Left-Drag: Orbit  |  Right-Drag: Pan  |  Scroll: Zoom  |  Double-Click: Reset",
-        egui::FontId::proportional(11.5),
-        Color32::from_gray(145),
-    );
-}
-
-/// Draws a dark translucent pill behind a 3D-projected label so text stays readable over any mesh.
-fn paint_pill_label(
-    painter: &egui::Painter,
-    pos: egui::Pos2,
-    text: &str,
-    font: egui::FontId,
-    text_color: Color32,
-    bg_color: Color32,
-    border_color: Color32,
-) {
-    let galley = painter.layout_no_wrap(text.to_owned(), font, text_color);
-    let pad = Vec2::new(5.0, 2.0);
-    let box_rect = Rect::from_center_size(pos, galley.size() + pad * 2.0);
-    painter.rect_filled(box_rect, CornerRadius::same(4), bg_color);
-    painter.rect_stroke(
-        box_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, border_color),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(box_rect.min + pad, galley, text_color);
-}
-
-/// Projects numeric tick labels and bold axis-direction titles directly onto the 3D axes.
-fn draw_3d_axis_labels(
-    ui: &egui::Ui,
-    rect: Rect,
-    camera: &OrbitCamera,
-    surface: &RiskSurface,
-    axis_mode: AxisMode,
-    height_scale: f32,
-    scale_abs: f32,
-) {
-    let painter = ui.painter().with_clip_rect(rect);
-    let bg = Color32::from_rgba_unmultiplied(12, 16, 24, 210);
-    let tick_font = egui::FontId::monospace(11.0);
-    let title_font = egui::FontId::proportional(13.0);
-
-    let x_col = Color32::from_rgb(248, 128, 118);
-    let z_col = Color32::from_rgb(92, 224, 212);
-    let y_col = Color32::from_rgb(250, 218, 102);
-
-    let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
-    let x_max = surface.x_axis.last().copied().unwrap_or(1.0);
-    let z_min = surface.y_axis.first().copied().unwrap_or(0.0);
-    let z_max = surface.y_axis.last().copied().unwrap_or(1.0);
-
-    // X-axis (Spot) ticks along z = -1.16
-    for i in 0..=4 {
-        let frac = i as f32 / 4.0;
-        let world = Vec3::new(-1.0 + 2.0 * frac, 0.0, -1.16);
-        let val = x_min + frac * (x_max - x_min);
-        if let Some(p) = camera.project_to_screen(world, rect) {
-            paint_pill_label(
-                &painter,
-                p,
-                &format!("{val:.0}"),
-                tick_font.clone(),
-                x_col,
-                bg,
-                Color32::from_rgba_unmultiplied(248, 128, 118, 90),
-            );
-        }
-    }
-    if let Some(p) = camera.project_to_screen(Vec3::new(1.26, 0.0, -1.0), rect) {
-        paint_pill_label(&painter, p, "Spot ->", title_font.clone(), x_col, bg, x_col);
-    }
-
-    // Z-axis (Vol or Time) ticks along x = -1.18
-    for i in 0..=4 {
-        let frac = i as f32 / 4.0;
-        let world = Vec3::new(-1.18, 0.0, -1.0 + 2.0 * frac);
-        let val = z_min + frac * (z_max - z_min);
-        let label = match axis_mode {
-            AxisMode::SpotVsVol => format!("{:.0}%", val * 100.0),
-            AxisMode::SpotVsTime => format!("{val:.2}y"),
-        };
-        if let Some(p) = camera.project_to_screen(world, rect) {
-            paint_pill_label(
-                &painter,
-                p,
-                &label,
-                tick_font.clone(),
-                z_col,
-                bg,
-                Color32::from_rgba_unmultiplied(92, 224, 212, 90),
-            );
-        }
-    }
-    let z_title = match axis_mode {
-        AxisMode::SpotVsVol => "Vol ->",
-        AxisMode::SpotVsTime => "Time ->",
-    };
-    if let Some(p) = camera.project_to_screen(Vec3::new(-1.0, 0.0, 1.26), rect) {
-        paint_pill_label(&painter, p, z_title, title_font.clone(), z_col, bg, z_col);
-    }
-
-    // Y-axis (Metric height): -scale, highlighted 0, +scale
-    let h = height_scale.max(0.1);
-    for (y_world, label, is_zero) in [
-        (-h, format!("-{scale_abs:.2}"), false),
-        (0.0, "0".to_owned(), true),
-        (h, format!("+{scale_abs:.2}"), false),
-    ] {
-        let world = Vec3::new(-1.14, y_world, -1.14);
-        if let Some(p) = camera.project_to_screen(world, rect) {
-            let (fg, pill_bg, border) = if is_zero {
-                (
-                    Color32::from_rgb(16, 20, 28),
-                    Color32::from_rgb(245, 247, 250),
-                    y_col,
-                )
-            } else {
-                (
-                    y_col,
-                    bg,
-                    Color32::from_rgba_unmultiplied(250, 218, 102, 110),
-                )
-            };
-            paint_pill_label(&painter, p, &label, tick_font.clone(), fg, pill_bg, border);
-        }
-    }
-    if let Some(p) = camera.project_to_screen(Vec3::new(-1.0, h * 1.28, -1.0), rect) {
-        paint_pill_label(
-            &painter,
-            p,
-            &format!("{} ^", surface.metric.label()),
-            title_font,
-            y_col,
-            bg,
-            y_col,
-        );
-    }
-}
-
-/// Projects a clear marker onto the 3D surface at the portfolio's reference starting point
-/// `(S0, Vol0)` or `(S0, t=0)` whenever it lies inside the current grid.
-#[allow(clippy::too_many_arguments)]
-fn draw_start_point_marker(
-    ui: &egui::Ui,
-    rect: Rect,
-    camera: &OrbitCamera,
-    surface: &RiskSurface,
-    base_market: &MarketData,
-    axis_mode: AxisMode,
-    height_scale: f32,
-    scale_abs: f32,
-) {
-    let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
-    let x_max = surface.x_axis.last().copied().unwrap_or(1.0);
-    let z_min = surface.y_axis.first().copied().unwrap_or(0.0);
-    let z_max = surface.y_axis.last().copied().unwrap_or(1.0);
-
-    let ref_x = base_market.spot.value() as f32;
-    let (ref_z, tag) = match axis_mode {
-        AxisMode::SpotVsVol => {
-            let v = base_market.flat_vol.value() as f32;
-            (v, format!("Start ({ref_x:.0}, {:.0}%)", v * 100.0))
-        }
-        AxisMode::SpotVsTime => (0.0_f32, format!("Start ({ref_x:.0}, t=0)")),
-    };
-
-    if ref_x < x_min || ref_x > x_max || ref_z < z_min || ref_z > z_max {
-        return;
-    }
-
-    let fx = ((ref_x - x_min) / (x_max - x_min).max(1e-6)).clamp(0.0, 1.0);
-    let fz = ((ref_z - z_min) / (z_max - z_min).max(1e-6)).clamp(0.0, 1.0);
-    let raw_val = sample_surface(surface, fx, fz);
-    let signed_norm = (raw_val / scale_abs.max(1e-12)).clamp(-1.0, 1.0);
-
-    let world = Vec3::new(-1.0 + 2.0 * fx, signed_norm * height_scale, -1.0 + 2.0 * fz);
-
-    if let Some(p) = camera.project_to_screen(world, rect) {
-        let painter = ui.painter().with_clip_rect(rect);
-        painter.circle_filled(p, 5.5, Color32::from_rgb(255, 232, 102));
-        painter.circle_stroke(p, 5.5, Stroke::new(1.8, Color32::from_rgb(16, 20, 28)));
-        paint_pill_label(
-            &painter,
-            egui::pos2(p.x, p.y - 18.0),
-            &format!("{tag}: {raw_val:+.2}"),
-            egui::FontId::monospace(11.0),
-            Color32::from_rgb(255, 240, 150),
-            Color32::from_rgba_unmultiplied(12, 16, 24, 220),
-            Color32::from_rgb(255, 232, 102),
-        );
-    }
-}
-
-/// Bilinearly samples a `RiskSurface` at normalized grid fractions `(fx, fz) in [0, 1]^2`.
-fn sample_surface(surface: &RiskSurface, fx: f32, fz: f32) -> f32 {
-    let nx = surface.nx();
-    let ny = surface.ny();
-    if nx < 2 || ny < 2 {
-        return 0.0;
-    }
-    let gx = fx * (nx - 1) as f32;
-    let gz = fz * (ny - 1) as f32;
-    #[allow(clippy::cast_sign_loss)]
-    let ix0 = (gx.floor() as usize).min(nx - 2);
-    #[allow(clippy::cast_sign_loss)]
-    let iz0 = (gz.floor() as usize).min(ny - 2);
-    let tx = gx - ix0 as f32;
-    let tz = gz - iz0 as f32;
-
-    let v00 = surface.get(ix0, iz0).unwrap_or(0.0);
-    let v10 = surface.get(ix0 + 1, iz0).unwrap_or(0.0);
-    let v01 = surface.get(ix0, iz0 + 1).unwrap_or(0.0);
-    let v11 = surface.get(ix0 + 1, iz0 + 1).unwrap_or(0.0);
-
-    let top = v00 + tx * (v10 - v00);
-    let bot = v01 + tx * (v11 - v01);
-    top + tz * (bot - top)
-}
-
-impl RiskVizApp {
     fn draw_portfolio_panel_summary(&mut self, ui: &mut egui::Ui) {
         let title = match self.portfolio_manager.preset() {
             PortfolioPreset::ExoticIssuer => "Portfolio (Exotic M3)",
@@ -1123,4 +763,94 @@ impl RiskVizApp {
             }
         });
     }
+}
+
+impl eframe::App for RiskVizApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1e3;
+        self.last_frame_instant = now;
+        if dt_ms > 0.0 && dt_ms < 500.0 {
+            self.smoothed_frame_ms = 0.90 * self.smoothed_frame_ms + 0.10 * dt_ms;
+        }
+
+        // Animated time-travel scrubbing in SpotVsVol mode
+        if self.playing_time && self.compute.axis_mode == AxisMode::SpotVsVol {
+            let dt_yr = (dt_ms.clamp(0.0, 100.0) * 1e-3) * self.time_play_speed;
+            if dt_yr > 0.0 {
+                let next_t = self.compute.time_advance + dt_yr;
+                if next_t >= 0.99 {
+                    self.compute.time_advance = 0.99;
+                    self.playing_time = false;
+                } else {
+                    self.compute.time_advance = next_t;
+                }
+                self.recompute_surface();
+            }
+            ui.ctx().request_repaint();
+        }
+
+        egui::Panel::left("controls_panel")
+            .resizable(true)
+            .default_size(275.0)
+            .min_size(230.0)
+            .show(ui, |ui| {
+                self.draw_side_panel(ui);
+            });
+
+        egui::Panel::bottom("hud_panel")
+            .resizable(false)
+            .show(ui, |ui| {
+                self.draw_bottom_hud(ui);
+            });
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                self.draw_viewport(ui);
+            });
+
+        let engine = self.core_engine();
+        let pde_cfg = self.compute.pde_config();
+        if self.portfolio_manager.show_window(
+            ui.ctx(),
+            &mut self.show_portfolio_manager,
+            &self.base_market,
+            self.start_greeks,
+            engine,
+            pde_cfg,
+        ) {
+            self.rebuild_portfolio_and_surface();
+        }
+    }
+}
+
+fn compute_surface(
+    portfolio: &Portfolio,
+    market: &MarketData,
+    params: ComputeParams,
+    engine: CorePricingEngine,
+) -> Result<(RiskSurface, f64), risk_core::DomainError> {
+    let spot = PositiveAxis::new(params.spot_min, params.spot_max, params.grid_steps)?;
+    let axes = match params.axis_mode {
+        AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
+            spot,
+            vol: PositiveAxis::new(
+                params.vol_min_pct * 0.01,
+                params.vol_max_pct * 0.01,
+                params.grid_steps,
+            )?,
+            time_advance: TimeAdvance::new(params.time_advance)?,
+        },
+        AxisMode::SpotVsTime => SurfaceAxes::SpotVsTime {
+            spot,
+            time_advance: NonNegativeAxis::new(0.0, params.time_max, params.grid_steps)?,
+            vol: Volatility::new(params.fixed_vol_pct * 0.01)?,
+        },
+    };
+
+    let t0 = Instant::now();
+    let surface = evaluate_surface(portfolio, market, &axes, params.metric, engine)?;
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+    Ok((surface, elapsed_ms))
 }
