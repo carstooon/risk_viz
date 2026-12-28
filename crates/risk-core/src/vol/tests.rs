@@ -640,3 +640,48 @@ fn local_vol_time_slice_diffusion_and_sticky_strike_offset_match_direct_formula(
         }
     }
 }
+
+#[test]
+fn frozen_local_vol_geom_matches_time_slice_diffusion_across_vol_shifts_and_rules() {
+    let mkt = reference_local_vol_market().unwrap();
+    let eq_iv = mkt.vol_surface.clone().unwrap();
+    let flat_iv = ImpliedVolSurface::new(eq_iv.atm_curve().clone(), SsviParams::flat());
+    let cfg = LocalVolConfig::DEFAULT;
+    let nodes = [0.0, 0.5, 2.0, 4.5, 6.0, 10.0, 75.0, 100.0, 125.0, 180.0, 300.0];
+    let step_mid_times = [0.005, 0.15, 0.45, 0.95];
+    let target_vols = [0.10, 0.20, 0.40];
+    let n_int = nodes.len() - 2;
+    let mut out_a = vec![0.0; n_int];
+
+    for iv in [&eq_iv, &flat_iv] {
+        for rule in VolStickyRule::ALL {
+            let base_lv = LocalVolSurface::from_market(iv.clone(), &mkt, rule, cfg).unwrap();
+            let reanchored = base_lv.reanchor(Spot::new(112.5).unwrap()).unwrap();
+
+            for lv in [&base_lv, &reanchored] {
+                let geom = lv.build_frozen_geom(&nodes, &step_mid_times);
+                for &sigma in &target_vols {
+                    let delta = sigma - lv.iv_surface().base_atm_vol_raw();
+                    let iv_shifted = lv.iv_surface().with_parallel_vol_shift_floored(delta, 1e-3);
+                    let shifted_lv = lv.shift_parallel_to_vol(sigma, 1e-3);
+
+                    for (si, &t_mid) in step_mid_times.iter().enumerate() {
+                        geom.eval_step_diffusion_coeffs(si, &iv_shifted, &mut out_a);
+                        let slice = shifted_lv.time_slice(t_mid);
+                        for j in 0..n_int {
+                            let s = nodes[j + 1];
+                            let expected = slice.diffusion_coeff_at_spot(s);
+                            let tol = 1e-12 * expected.abs().max(1.0);
+                            assert!(
+                                (out_a[j] - expected).abs() <= tol,
+                                "geom mismatch rule={rule:?} eta={} sigma={sigma} t={t_mid} s={s}: {} vs {expected}",
+                                iv.params().eta(),
+                                out_a[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

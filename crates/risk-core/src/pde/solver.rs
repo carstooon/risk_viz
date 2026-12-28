@@ -7,6 +7,8 @@
 //! dV/dt + 0.5 * sigma^2 * S^2 * d^2V/dS^2 + (r(t) - q(t)) * S * dV/dS - r(t) * V = 0
 //! ```
 
+use rayon::prelude::*;
+
 use crate::{
     DomainError,
     instrument::{
@@ -19,6 +21,10 @@ use crate::{
         tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
     },
     portfolio::RiskMetric,
+    vol::{
+        implied::ImpliedVolSurface,
+        local_vol::{FrozenLocalVolGeom, LocalVolSurface},
+    },
 };
 
 const TIME_TOL: f64 = 1e-12;
@@ -285,7 +291,6 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
     instrument: &Instrument,
     spec: VolSweepSpec<'_>,
     qty: f64,
-    ws: &mut PdeWorkspace,
     target: &mut VolSweepTarget<'_>,
 ) -> Result<(), DomainError> {
     if spec.vols.is_empty() {
@@ -322,7 +327,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Vanilla(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, ws, target)
+            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, target)
         }
         Instrument::Digital {
             option_type,
@@ -333,17 +338,17 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 TerminalPayoff::Digital(*option_type, strike.value()),
                 maturity.years(),
             );
-            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, ws, target)
+            sweep_single_problem_frozen(&problem, strike.value(), &sweep, qty, target)
         }
         Instrument::Barrier(bar) => {
             let k = bar.strike().value();
             match barrier_problems(bar) {
                 BarrierProblems::KnockOut(problem) => {
-                    sweep_single_problem_frozen(&problem, k, &sweep, qty, ws, target)
+                    sweep_single_problem_frozen(&problem, k, &sweep, qty, target)
                 }
                 BarrierProblems::KnockIn { vanilla, out_adj } => {
-                    sweep_single_problem_frozen(&vanilla, k, &sweep, qty, ws, target)?;
-                    sweep_single_problem_frozen(&out_adj, k, &sweep, -qty, ws, target)
+                    sweep_single_problem_frozen(&vanilla, k, &sweep, qty, target)?;
+                    sweep_single_problem_frozen(&out_adj, k, &sweep, -qty, target)
                 }
             }
         }
@@ -353,7 +358,6 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 &embedded,
                 spec,
                 -qty * rc.put_ratio(),
-                ws,
                 target,
             )?;
             // Deterministic bond + coupons have zero vol sensitivity (no effect on PvAndDelta
@@ -384,12 +388,232 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
     }
 }
 
+#[derive(Clone, Copy)]
+struct StepRates {
+    r_bar: f64,
+    drift_rate: f64,
+}
+
+#[derive(Clone, Copy)]
+struct CachedLocalVol<'a> {
+    geom: &'a FrozenLocalVolGeom,
+    iv: &'a ImpliedVolSurface,
+    base: &'a LocalVolSurface,
+}
+
+#[derive(Clone, Copy)]
+struct SolveOverrides<'a> {
+    step_rates: Option<&'a [StepRates]>,
+    lv_cached: Option<CachedLocalVol<'a>>,
+    compute_theta: bool,
+}
+
+impl SolveOverrides<'_> {
+    const NONE: Self = Self {
+        step_rates: None,
+        lv_cached: None,
+        compute_theta: true,
+    };
+}
+
+#[derive(Clone, Copy)]
+enum StepVolSource<'a> {
+    Market(PdeVol<'a>),
+    CachedLocal {
+        geom: &'a FrozenLocalVolGeom,
+        iv: &'a ImpliedVolSurface,
+        step_idx: usize,
+    },
+}
+
+#[derive(Clone, Copy)]
+enum SnapshotVol<'a> {
+    Market(PdeVol<'a>),
+    ShiftedLocal {
+        base: &'a LocalVolSurface,
+        iv: &'a ImpliedVolSurface,
+    },
+}
+
+#[inline]
+fn extract_metric(metric: RiskMetric, buf: &PdeSnapshotSet, ix: usize) -> f64 {
+    match metric {
+        RiskMetric::Pv => buf.pv[ix],
+        RiskMetric::Delta => buf.delta[ix],
+        RiskMetric::Gamma => buf.gamma[ix],
+        RiskMetric::Charm => buf.charm[ix],
+        RiskMetric::Theta => buf.theta[ix],
+        RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FrozenSweepRunner<'a> {
+    problem: &'a PdeProblem<'a>,
+    plan: &'a FrozenPdePlan,
+    sweep: &'a VolSweepCtx<'a>,
+    step_rates: &'a [StepRates],
+    lv_geom: Option<&'a FrozenLocalVolGeom>,
+    compute_theta: bool,
+}
+
+impl FrozenSweepRunner<'_> {
+    fn solve_row(
+        self,
+        sigma: f64,
+        ws: &mut PdeWorkspace,
+        buf: &mut PdeSnapshotSet,
+    ) -> Result<(), DomainError> {
+        let snaps = [0.0];
+        if let (PdeVol::Local { surface, .. }, Some(geom)) =
+            (self.sweep.spec.base_market.vol, self.lv_geom)
+        {
+            let delta = sigma - surface.iv_surface().base_atm_vol_raw();
+            let iv_shifted = surface
+                .iv_surface()
+                .with_parallel_vol_shift_floored(delta, 1e-3);
+            let overrides = SolveOverrides {
+                step_rates: Some(self.step_rates),
+                lv_cached: Some(CachedLocalVol {
+                    geom,
+                    iv: &iv_shifted,
+                    base: surface,
+                }),
+                compute_theta: self.compute_theta,
+            };
+            solve_problem_with_plan_core(
+                self.problem,
+                self.plan,
+                self.sweep.spec.base_market,
+                self.sweep.spec.query_spots,
+                &snaps,
+                overrides,
+                ws,
+                buf,
+            )
+        } else {
+            let m = PdeMarket {
+                vol: PdeVol::Flat(sigma),
+                ..self.sweep.spec.base_market
+            };
+            let overrides = SolveOverrides {
+                step_rates: Some(self.step_rates),
+                lv_cached: None,
+                compute_theta: self.compute_theta,
+            };
+            solve_problem_with_plan_core(
+                self.problem,
+                self.plan,
+                m,
+                self.sweep.spec.query_spots,
+                &snaps,
+                overrides,
+                ws,
+                buf,
+            )
+        }
+    }
+}
+
+fn precompute_step_rates(plan: &FrozenPdePlan, market: PdeMarket<'_>) -> Vec<StepRates> {
+    plan.time_grid
+        .steps
+        .iter()
+        .map(|s| {
+            let dt = s.t_high - s.t_low;
+            if dt <= 0.0 {
+                return StepRates {
+                    r_bar: 0.0,
+                    drift_rate: 0.0,
+                };
+            }
+            let r_bar = (market.discount_curve.integral_raw(s.t_high)
+                - market.discount_curve.integral_raw(s.t_low))
+                / dt;
+            let q_bar = (market.borrow_curve.integral_raw(s.t_high)
+                - market.borrow_curve.integral_raw(s.t_low))
+                / dt;
+            StepRates {
+                r_bar,
+                drift_rate: r_bar - q_bar,
+            }
+        })
+        .collect()
+}
+
+fn sweep_base_metrics(
+    runner: FrozenSweepRunner<'_>,
+    vols: &[f64],
+    nx: usize,
+    scale: f64,
+    metrics: &[RiskMetric],
+    out_grids: &mut [Vec<f64>],
+) -> Result<(), DomainError> {
+    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+    match out_grids {
+        [g0] => {
+            let m0 = metrics[0];
+            g0.par_chunks_mut(nx)
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (row_idx, r0)| {
+                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    for (ix, cell) in r0.iter_mut().enumerate() {
+                        *cell += scale * extract_metric(m0, buf, ix);
+                    }
+                    Ok(())
+                })
+        }
+        [g0, g1] => {
+            let (m0, m1) = (metrics[0], metrics[1]);
+            g0.par_chunks_mut(nx)
+                .zip(g1.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (row_idx, (r0, r1))| {
+                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    for ix in 0..nx {
+                        r0[ix] += scale * extract_metric(m0, buf, ix);
+                        r1[ix] += scale * extract_metric(m1, buf, ix);
+                    }
+                    Ok(())
+                })
+        }
+        [g0, g1, g2] => {
+            let (m0, m1, m2) = (metrics[0], metrics[1], metrics[2]);
+            g0.par_chunks_mut(nx)
+                .zip(g1.par_chunks_mut(nx))
+                .zip(g2.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (row_idx, ((r0, r1), r2))| {
+                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    for ix in 0..nx {
+                        r0[ix] += scale * extract_metric(m0, buf, ix);
+                        r1[ix] += scale * extract_metric(m1, buf, ix);
+                        r2[ix] += scale * extract_metric(m2, buf, ix);
+                    }
+                    Ok(())
+                })
+        }
+        _ => {
+            let (mut ws, mut buf) = init_buf();
+            for (row_idx, &sigma) in vols.iter().enumerate() {
+                runner.solve_row(sigma, &mut ws, &mut buf)?;
+                let row = row_idx * nx;
+                for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
+                    for ix in 0..nx {
+                        out_grid[row + ix] += scale * extract_metric(metric, &buf, ix);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn sweep_single_problem_frozen(
     problem: &PdeProblem<'_>,
     strike: f64,
     sweep: &VolSweepCtx<'_>,
     scale: f64,
-    ws: &mut PdeWorkspace,
     target: &mut VolSweepTarget<'_>,
 ) -> Result<(), DomainError> {
     let snaps = [0.0];
@@ -402,66 +626,61 @@ fn sweep_single_problem_frozen(
         &snaps,
         sweep.spec.config,
     )?;
-    let mut buf = std::mem::take(&mut ws.scratch_sub);
-    buf.ensure_zeroed(nx, 1);
-    let res = (|| {
-        for (row_idx, &sigma) in sweep.spec.vols.iter().enumerate() {
-            let shifted_lv = match sweep.spec.base_market.vol {
-                PdeVol::Flat(_) => None,
-                PdeVol::Local { surface, .. } => Some(surface.shift_parallel_to_vol(sigma, 1e-3)),
-            };
-            let pde_vol = match shifted_lv.as_ref() {
-                None => PdeVol::Flat(sigma),
-                Some(lv) => PdeVol::Local {
-                    surface: lv,
-                    ref_vol: lv.representative_vol(),
-                },
-            };
-            let m = PdeMarket {
-                vol: pde_vol,
-                ..sweep.spec.base_market
-            };
-            solve_problem_with_plan(
-                problem,
-                &plan,
-                m,
-                sweep.spec.query_spots,
-                &snaps,
-                ws,
-                &mut buf,
-            )?;
-            let row = row_idx * nx;
-            match target {
-                VolSweepTarget::PvAndDelta {
-                    pv_grid,
-                    delta_grid,
-                } => {
-                    for ix in 0..nx {
-                        pv_grid[row + ix] += scale * buf.pv[ix];
-                        delta_grid[row + ix] += scale * buf.delta[ix];
-                    }
-                }
-                VolSweepTarget::BaseMetrics { metrics, out_grids } => {
-                    for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
-                        for ix in 0..nx {
-                            let v = match metric {
-                                RiskMetric::Pv => buf.pv[ix],
-                                RiskMetric::Delta => buf.delta[ix],
-                                RiskMetric::Gamma => buf.gamma[ix],
-                                RiskMetric::Charm => buf.charm[ix],
-                                RiskMetric::Theta => buf.theta[ix],
-                                RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
-                            };
-                            out_grid[row + ix] += scale * v;
-                        }
-                    }
-                }
-            }
+
+    let step_rates = precompute_step_rates(&plan, sweep.spec.base_market);
+    let lv_geom = match sweep.spec.base_market.vol {
+        PdeVol::Flat(_) => None,
+        PdeVol::Local { surface, .. } => {
+            let step_mid_times: Vec<f64> = plan
+                .time_grid
+                .steps
+                .iter()
+                .map(|s| f64::midpoint(s.t_low, s.t_high))
+                .collect();
+            Some(surface.build_frozen_geom(&plan.grid.nodes, &step_mid_times))
         }
-        Ok(())
-    })();
-    ws.scratch_sub = buf;
-    res
+    };
+    let vols = sweep.spec.vols;
+
+    match target {
+        VolSweepTarget::PvAndDelta {
+            pv_grid,
+            delta_grid,
+        } => {
+            let runner = FrozenSweepRunner {
+                problem,
+                plan: &plan,
+                sweep,
+                step_rates: &step_rates,
+                lv_geom: lv_geom.as_ref(),
+                compute_theta: false,
+            };
+            let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+            pv_grid
+                .par_chunks_mut(nx)
+                .zip(delta_grid.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (row_idx, (pv_row, delta_row))| {
+                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    for ix in 0..nx {
+                        pv_row[ix] += scale * buf.pv[ix];
+                        delta_row[ix] += scale * buf.delta[ix];
+                    }
+                    Ok(())
+                })
+        }
+        VolSweepTarget::BaseMetrics { metrics, out_grids } => {
+            let runner = FrozenSweepRunner {
+                problem,
+                plan: &plan,
+                sweep,
+                step_rates: &step_rates,
+                lv_geom: lv_geom.as_ref(),
+                compute_theta: metrics.contains(&RiskMetric::Theta),
+            };
+            sweep_base_metrics(runner, vols, nx, scale, metrics, out_grids)
+        }
+    }
 }
 
 /// Evaluates an [`Instrument`] at one or more `query_spots` and `snapshot_times`
@@ -973,6 +1192,29 @@ fn solve_problem_with_plan(
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) -> Result<(), DomainError> {
+    solve_problem_with_plan_core(
+        problem,
+        plan,
+        market,
+        query_spots,
+        snapshot_times,
+        SolveOverrides::NONE,
+        ws,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_problem_with_plan_core(
+    problem: &PdeProblem<'_>,
+    plan: &FrozenPdePlan,
+    market: PdeMarket<'_>,
+    query_spots: &[f64],
+    snapshot_times: &[f64],
+    overrides: SolveOverrides<'_>,
+    ws: &mut PdeWorkspace,
+    out: &mut PdeSnapshotSet,
+) -> Result<(), DomainError> {
     let grid = &plan.grid;
     let tg = &plan.time_grid;
     let n = grid.len();
@@ -985,18 +1227,45 @@ fn solve_problem_with_plan(
         out.zero_out();
     }
 
+    let snap_vol = match overrides.lv_cached {
+        Some(cached) => SnapshotVol::ShiftedLocal {
+            base: cached.base,
+            iv: cached.iv,
+        },
+        None => SnapshotVol::Market(market.vol),
+    };
+
     ws.ensure_len(n);
-    initialize_terminal_state(problem, grid, tg, market, query_spots, ws, out);
+    initialize_terminal_state(
+        problem,
+        grid,
+        tg,
+        market,
+        snap_vol,
+        overrides.compute_theta,
+        query_spots,
+        ws,
+        out,
+    );
 
     let mut has_prev = false;
     let mut t_prev = problem.maturity;
 
-    for step in &tg.steps {
+    for (step_idx, step) in tg.steps.iter().enumerate() {
         let dt = step.t_high - step.t_low;
         if dt <= 0.0 {
             continue;
         }
-        assemble_tridiag_step(problem, grid, market, *step, ws);
+        let rates = overrides.step_rates.map(|sr| sr[step_idx]);
+        let vol_src = match overrides.lv_cached {
+            Some(cached) => StepVolSource::CachedLocal {
+                geom: cached.geom,
+                iv: cached.iv,
+                step_idx,
+            },
+            None => StepVolSource::Market(market.vol),
+        };
+        assemble_tridiag_step_with(problem, grid, market, *step, rates, vol_src, ws);
 
         let need_charm_prev = step
             .end_knot
@@ -1031,10 +1300,12 @@ fn solve_problem_with_plan(
                         problem,
                         grid,
                         market,
+                        snap_vol,
                         SnapshotMeta {
                             t_snap: knot.time,
                             prev_time,
                             snap_idx,
+                            compute_theta: overrides.compute_theta,
                         },
                         query_spots,
                         ws,
@@ -1051,11 +1322,14 @@ fn solve_problem_with_plan(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn initialize_terminal_state(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     tg: &TimeGrid,
     market: PdeMarket<'_>,
+    snap_vol: SnapshotVol<'_>,
+    compute_theta: bool,
     query_spots: &[f64],
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
@@ -1088,10 +1362,12 @@ fn initialize_terminal_state(
                 problem,
                 grid,
                 market,
+                snap_vol,
                 SnapshotMeta {
                     t_snap: problem.maturity,
                     prev_time: None,
                     snap_idx,
+                    compute_theta,
                 },
                 query_spots,
                 ws,
@@ -1101,11 +1377,13 @@ fn initialize_terminal_state(
     }
 }
 
-fn assemble_tridiag_step(
+fn assemble_tridiag_step_with(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
     step: TimeStep,
+    rates: Option<StepRates>,
+    vol_src: StepVolSource<'_>,
     ws: &mut PdeWorkspace,
 ) {
     let t_low = step.t_low;
@@ -1114,12 +1392,17 @@ fn assemble_tridiag_step(
     let n = grid.len();
     let dt = t_high - t_low;
     let one_minus_theta = 1.0 - theta;
-    let r_bar = (market.discount_curve.integral_raw(t_high)
-        - market.discount_curve.integral_raw(t_low))
-        / dt;
-    let q_bar =
-        (market.borrow_curve.integral_raw(t_high) - market.borrow_curve.integral_raw(t_low)) / dt;
-    let drift_rate = r_bar - q_bar;
+    let (r_bar, drift_rate) = if let Some(sr) = rates {
+        (sr.r_bar, sr.drift_rate)
+    } else {
+        let r_bar = (market.discount_curve.integral_raw(t_high)
+            - market.discount_curve.integral_raw(t_low))
+            / dt;
+        let q_bar = (market.borrow_curve.integral_raw(t_high)
+            - market.borrow_curve.integral_raw(t_low))
+            / dt;
+        (r_bar, r_bar - q_bar)
+    };
 
     // Left boundary (i = 0)
     ws.lower[0] = 0.0;
@@ -1144,8 +1427,8 @@ fn assemble_tridiag_step(
     // Interior nodes (i = 1..n-1)
     let t_dt = theta * dt;
     let omt_dt = one_minus_theta * dt;
-    match market.vol {
-        PdeVol::Flat(sigma) => {
+    match vol_src {
+        StepVolSource::Market(PdeVol::Flat(sigma)) => {
             let sigma_sq = sigma * sigma;
             for i in 1..n - 1 {
                 let s = grid.nodes[i];
@@ -1154,11 +1437,21 @@ fn assemble_tridiag_step(
                 fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
         }
-        PdeVol::Local { surface, .. } => {
+        StepVolSource::Market(PdeVol::Local { surface, .. }) => {
             let slice = surface.time_slice(f64::midpoint(t_low, t_high));
             for i in 1..n - 1 {
                 let s = grid.nodes[i];
                 let a = slice.diffusion_coeff_at_spot(s);
+                let b = drift_rate * s;
+                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+            }
+        }
+        StepVolSource::CachedLocal { geom, iv, step_idx } => {
+            geom.eval_step_diffusion_coeffs(step_idx, iv, &mut ws.diff_a[..n - 2]);
+            for j in 0..n - 2 {
+                let i = j + 1;
+                let s = grid.nodes[i];
+                let a = ws.diff_a[j];
                 let b = drift_rate * s;
                 fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
@@ -1316,12 +1609,15 @@ struct SnapshotMeta {
     t_snap: f64,
     prev_time: Option<f64>,
     snap_idx: usize,
+    compute_theta: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_snapshot(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
+    snap_vol: SnapshotVol<'_>,
     meta: SnapshotMeta,
     query_spots: &[f64],
     ws: &mut PdeWorkspace,
@@ -1357,12 +1653,17 @@ fn record_snapshot(
     // and linear interpolation for finite-difference derivatives.
     pchip_slopes(&grid.nodes[..n], &ws.v_curr[..n], &mut ws.slopes[..n]);
 
-    let r = market.discount_curve.forward_rate_raw(t_snap);
-    let q = market.borrow_curve.forward_rate_raw(t_snap);
-    let drift_rate = r - q;
-    let lv_slice = match market.vol {
-        PdeVol::Flat(_) => None,
-        PdeVol::Local { surface, .. } => Some(surface.time_slice(t_snap)),
+    let (r, drift_rate, lv_slice) = if meta.compute_theta {
+        let r = market.discount_curve.forward_rate_raw(t_snap);
+        let q = market.borrow_curve.forward_rate_raw(t_snap);
+        let lv_slice = match snap_vol {
+            SnapshotVol::Market(PdeVol::Flat(_)) => None,
+            SnapshotVol::Market(PdeVol::Local { surface, .. }) => Some(surface.time_slice(t_snap)),
+            SnapshotVol::ShiftedLocal { base, iv } => Some(base.time_slice_with_iv(iv, t_snap)),
+        };
+        (r, r - q, lv_slice)
+    } else {
+        (0.0, 0.0, None)
     };
 
     for (ix, &s) in query_spots.iter().enumerate() {
@@ -1371,20 +1672,30 @@ fn record_snapshot(
             && bar.is_knocked(s)
         {
             out.pv[row + ix] = bar.rebate_pv(t_snap, problem.maturity, market.discount_curve);
-            out.theta[row + ix] = bar.rebate_theta(t_snap, problem.maturity, market.discount_curve);
+            if meta.compute_theta {
+                out.theta[row + ix] =
+                    bar.rebate_theta(t_snap, problem.maturity, market.discount_curve);
+            }
             continue;
         }
 
         let pv = pchip_eval(&grid.nodes[..n], &ws.v_curr[..n], &ws.slopes[..n], s);
         let delta = grid.interp_linear(&ws.delta_curr[..n], s);
         let gamma = grid.interp_linear(&ws.gamma_curr[..n], s);
-        let half_sigma_sq_s_sq = match (market.vol, lv_slice.as_ref()) {
-            (PdeVol::Flat(sigma), _) => 0.5 * sigma * sigma * s * s,
-            (PdeVol::Local { .. }, Some(slice)) => slice.diffusion_coeff_at_spot(s),
-            (PdeVol::Local { ref_vol, .. }, None) => 0.5 * ref_vol * ref_vol * s * s,
+        let theta = if meta.compute_theta {
+            let half_sigma_sq_s_sq = match (snap_vol, lv_slice.as_ref()) {
+                (SnapshotVol::Market(PdeVol::Flat(sigma)), _) => 0.5 * sigma * sigma * s * s,
+                (_, Some(slice)) => slice.diffusion_coeff_at_spot(s),
+                (SnapshotVol::Market(PdeVol::Local { ref_vol, .. }), None) => {
+                    0.5 * ref_vol * ref_vol * s * s
+                }
+                (SnapshotVol::ShiftedLocal { .. }, None) => 0.0,
+            };
+            // PDE identity: dV/dt = r * V - (r - q) * S * Delta - 0.5 * sigma^2 * S^2 * Gamma
+            r * pv - drift_rate * s * delta - half_sigma_sq_s_sq * gamma
+        } else {
+            0.0
         };
-        // PDE identity: dV/dt = r * V - (r - q) * S * Delta - 0.5 * sigma^2 * S^2 * Gamma
-        let theta = r * pv - drift_rate * s * delta - half_sigma_sq_s_sq * gamma;
         let charm = prev_time.map_or(0.0, |tp| {
             let d_prev = grid.interp_linear(&ws.delta_prev[..n], s);
             (d_prev - delta) / (tp - t_snap)

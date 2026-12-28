@@ -297,33 +297,15 @@ fn eval_spot_vs_vol_padded_f64(
         config: ctx.config,
     };
     let total_cells = n_ext * nx;
-    let inst_sweeps = ctx
-        .advanced
-        .par_iter()
-        .filter_map(|(adv, qty, _)| match adv {
-            AdvancedInstrument::Live(inst) => Some((inst, *qty)),
-            AdvancedInstrument::Expired
-            | AdvancedInstrument::CashAtExpiry { .. }
-            | AdvancedInstrument::RcBondOnly(_) => None,
-        })
-        .map_init(PdeWorkspace::new, |ws, (inst, qty)| {
-            let mut pv_grid = vec![0.0; total_cells];
-            let mut delta_grid = vec![0.0; total_cells];
-            let mut target = VolSweepTarget::PvAndDelta {
-                pv_grid: &mut pv_grid,
-                delta_grid: &mut delta_grid,
-            };
-            accumulate_instrument_vol_sweep_frozen(inst, sweep_spec, qty, ws, &mut target)?;
-            Ok((pv_grid, delta_grid))
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
-
     let mut pv_grid = vec![0.0; total_cells];
     let mut delta_grid = vec![0.0; total_cells];
-    for (pvs, deltas) in inst_sweeps {
-        for i in 0..total_cells {
-            pv_grid[i] += pvs[i];
-            delta_grid[i] += deltas[i];
+    let mut target = VolSweepTarget::PvAndDelta {
+        pv_grid: &mut pv_grid,
+        delta_grid: &mut delta_grid,
+    };
+    for (adv, qty, _) in ctx.advanced {
+        if let AdvancedInstrument::Live(inst) = adv {
+            accumulate_instrument_vol_sweep_frozen(inst, sweep_spec, *qty, &mut target)?;
         }
     }
 
@@ -362,7 +344,6 @@ fn eval_spot_vs_vol_base_frozen_f64(
 ) -> Result<Vec<Vec<f64>>, DomainError> {
     let nx = ctx.spots.len();
     let ny = ctx.vols.len();
-    let total_cells = nx * ny;
     let max_vol = ctx.vols.iter().copied().fold(0.0_f64, f64::max);
     let base_vol = match ctx.local_vol {
         None => PdeVol::Flat(max_vol),
@@ -385,61 +366,41 @@ fn eval_spot_vs_vol_base_frozen_f64(
         config: ctx.config,
     };
 
-    let inst_grids = ctx
-        .advanced
-        .par_iter()
-        .map_init(PdeWorkspace::new, |ws, (adv, qty, orig)| {
-            let mut out_grids = vec![vec![0.0; total_cells]; metrics.len()];
-            match adv {
-                AdvancedInstrument::Live(inst) => {
-                    let mut target = VolSweepTarget::BaseMetrics {
-                        metrics,
-                        out_grids: &mut out_grids,
-                    };
-                    accumulate_instrument_vol_sweep_frozen(
-                        inst,
-                        sweep_spec,
-                        *qty,
-                        ws,
-                        &mut target,
-                    )?;
-                }
-                AdvancedInstrument::Expired => {
-                    for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
-                        if metric == RiskMetric::Pv {
-                            for iy in 0..ny {
-                                let row = iy * nx;
-                                for (ix, &s) in ctx.spots.iter().enumerate() {
-                                    out_grid[row + ix] += qty * orig.expiry_payoff(s);
-                                }
+    let mut totals = init_cash_shares_grids(metrics, ctx.spots, ny, ctx.cash, ctx.shares);
+    for (adv, qty, orig) in ctx.advanced {
+        match adv {
+            AdvancedInstrument::Live(inst) => {
+                let mut target = VolSweepTarget::BaseMetrics {
+                    metrics,
+                    out_grids: &mut totals,
+                };
+                accumulate_instrument_vol_sweep_frozen(inst, sweep_spec, *qty, &mut target)?;
+            }
+            AdvancedInstrument::Expired => {
+                for (&metric, out_grid) in metrics.iter().zip(totals.iter_mut()) {
+                    if metric == RiskMetric::Pv {
+                        for iy in 0..ny {
+                            let row = iy * nx;
+                            for (ix, &s) in ctx.spots.iter().enumerate() {
+                                out_grid[row + ix] += qty * orig.expiry_payoff(s);
                             }
                         }
                     }
                 }
-                AdvancedInstrument::CashAtExpiry { amount, maturity } => {
-                    let pv =
-                        amount * (-ctx.shifted_market.discount_curve.integral_raw(*maturity)).exp();
-                    let r0 = ctx.shifted_market.discount_curve.forward_rate_raw(0.0);
-                    for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
-                        accumulate_pv_theta(out_grid, *qty, metric, pv, r0 * pv);
-                    }
-                }
-                AdvancedInstrument::RcBondOnly(rc) => {
-                    let (pv, theta) = rc.bond_pv_theta_at(&ctx.shifted_market.discount_curve, 0.0);
-                    for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
-                        accumulate_pv_theta(out_grid, *qty, metric, pv, theta);
-                    }
+            }
+            AdvancedInstrument::CashAtExpiry { amount, maturity } => {
+                let pv =
+                    amount * (-ctx.shifted_market.discount_curve.integral_raw(*maturity)).exp();
+                let r0 = ctx.shifted_market.discount_curve.forward_rate_raw(0.0);
+                for (&metric, out_grid) in metrics.iter().zip(totals.iter_mut()) {
+                    accumulate_pv_theta(out_grid, *qty, metric, pv, r0 * pv);
                 }
             }
-            Ok(out_grids)
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
-
-    let mut totals = init_cash_shares_grids(metrics, ctx.spots, ny, ctx.cash, ctx.shares);
-    for grids in inst_grids {
-        for (total, grid) in totals.iter_mut().zip(grids) {
-            for i in 0..total_cells {
-                total[i] += grid[i];
+            AdvancedInstrument::RcBondOnly(rc) => {
+                let (pv, theta) = rc.bond_pv_theta_at(&ctx.shifted_market.discount_curve, 0.0);
+                for (&metric, out_grid) in metrics.iter().zip(totals.iter_mut()) {
+                    accumulate_pv_theta(out_grid, *qty, metric, pv, theta);
+                }
             }
         }
     }

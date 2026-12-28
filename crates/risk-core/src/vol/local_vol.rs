@@ -342,6 +342,89 @@ impl LocalVolTimeSlice {
     }
 }
 
+/// Precomputed volatility-independent pure-spot geometry (`half_x_sq`, `y_dupire`, optional
+/// `y_ssvi`) for a frozen `(SpatialGrid, TimeGrid)` across all rows of a `SpotVsVol` sweep.
+#[derive(Debug, Clone)]
+pub(crate) struct FrozenLocalVolGeom {
+    n_int: usize,
+    eta: f64,
+    rho: f64,
+    gamma: f64,
+    denom_floor: f64,
+    min_lv_sq: f64,
+    max_lv_sq: f64,
+    has_distinct_y_ssvi: bool,
+    step_t_eff: Vec<f64>,
+    half_x_sq: Vec<f64>,
+    y_dupire: Vec<f64>,
+    y_ssvi: Vec<f64>,
+}
+
+impl FrozenLocalVolGeom {
+    /// Evaluates `0.5 * sigma_loc(S_i, t_step)^2 * S_i^2` for every interior spatial node
+    /// `i = 1..n-1` into `out_a[..n_int]`, with zero `.ln()`, `clamp()` on moneyness, `sqrt()`,
+    /// or `LocalVolSurface` cloning.
+    #[inline]
+    pub(crate) fn eval_step_diffusion_coeffs(
+        &self,
+        step_idx: usize,
+        iv: &ImpliedVolSurface,
+        out_a: &mut [f64],
+    ) {
+        let t_eff = self.step_t_eff[step_idx];
+        let atm = iv.atm_curve();
+        let params = iv.params();
+        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
+        let theta_prime = atm.forward_variance_raw(t_eff);
+
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let hx2 = &self.half_x_sq[row_start..row_end];
+        let out = &mut out_a[..self.n_int];
+
+        if self.eta == 0.0 {
+            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
+            for (a_out, &h) in out.iter_mut().zip(hx2) {
+                *a_out = clamped_var * h;
+            }
+            return;
+        }
+
+        let phi = params.phi(theta);
+        let lambda = (1.0 - self.gamma) / (1.0 + theta);
+        let y_dup = &self.y_dupire[row_start..row_end];
+
+        if self.has_distinct_y_ssvi {
+            let y_s = &self.y_ssvi[row_start..row_end];
+            for (((a_out, &h), &yd), &ys) in out.iter_mut().zip(hx2).zip(y_dup).zip(y_s) {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let jet =
+                    eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        } else {
+            for ((a_out, &h), &yd) in out.iter_mut().zip(hx2).zip(y_dup) {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let jet =
+                    eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        }
+    }
+}
+
 /// Dupire Local Volatility surface extracted from an [`ImpliedVolSurface`] consistently with
 /// the yield curve, borrow curve, and discrete cash dividends (Buehler 2006 pure-spot model).
 #[derive(Debug, Clone, PartialEq)]
@@ -508,14 +591,21 @@ impl LocalVolSurface {
     /// Precomputes a [`LocalVolTimeSlice`] at calendar time `t >= 0` for fast PDE step assembly.
     #[inline]
     pub(crate) fn time_slice(&self, t: f64) -> LocalVolTimeSlice {
+        self.time_slice_with_iv(&self.iv_surface, t)
+    }
+
+    /// Precomputes a [`LocalVolTimeSlice`] using an overridden [`ImpliedVolSurface`] without
+    /// cloning the enclosing [`LocalVolSurface`].
+    #[inline]
+    pub(crate) fn time_slice_with_iv(&self, iv: &ImpliedVolSurface, t: f64) -> LocalVolTimeSlice {
         let t_eff = t.max(self.config.min_time);
         let g_t = self.pure_growth(t_eff);
         let d_pv = self.pure_div_pv(t_eff);
         let f_x = ((self.scenario_spot.value() - self.d_pv_0) * g_t).max(1e-12);
         let f_x_ref = ((self.ref_spot.value() - self.d_pv_0) * g_t).max(1e-12);
 
-        let atm = self.iv_surface.atm_curve();
-        let params = self.iv_surface.params();
+        let atm = iv.atm_curve();
+        let params = iv.params();
         let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
         let theta_prime = atm.forward_variance_raw(t_eff);
         let phi = params.phi(theta);
@@ -539,6 +629,72 @@ impl LocalVolSurface {
             eta: params.eta(),
             lambda,
             config: self.config,
+        }
+    }
+
+    /// Precomputes all volatility-independent pure-spot geometry (`half_x_sq`, `y_dupire`, and
+    /// optional `y_ssvi`) on a frozen `(SpatialGrid, TimeGrid)` across all vol-sweep rows.
+    pub(crate) fn build_frozen_geom(
+        &self,
+        nodes: &[f64],
+        step_mid_times: &[f64],
+    ) -> FrozenLocalVolGeom {
+        let n_int = nodes.len().saturating_sub(2);
+        let n_steps = step_mid_times.len();
+        let total = n_steps * n_int;
+        let params = self.iv_surface.params();
+        let y_clamp = self.config.y_clamp;
+        let has_distinct_y_ssvi = self.sticky_rule == VolStickyRule::StickyStrike
+            && (self.scenario_spot.value() - self.ref_spot.value()).abs() > 0.0;
+
+        let mut step_t_eff = Vec::with_capacity(n_steps);
+        let mut half_x_sq = vec![0.0; total];
+        let mut y_dupire = vec![0.0; total];
+        let mut y_ssvi = vec![0.0; if has_distinct_y_ssvi { total } else { 0 }];
+
+        for (si, &t_mid) in step_mid_times.iter().enumerate() {
+            let t_eff = t_mid.max(self.config.min_time);
+            step_t_eff.push(t_eff);
+            let g_t = self.pure_growth(t_eff);
+            let d_pv = self.pure_div_pv(t_eff);
+            let f_x = ((self.scenario_spot.value() - self.d_pv_0) * g_t).max(1e-12);
+            let inv_f_x = 1.0 / f_x;
+            let y_ssvi_offset = if has_distinct_y_ssvi {
+                let f_x_ref = ((self.ref_spot.value() - self.d_pv_0) * g_t).max(1e-12);
+                (f_x / f_x_ref).ln()
+            } else {
+                0.0
+            };
+
+            let base = si * n_int;
+            for j in 0..n_int {
+                let s = nodes[j + 1];
+                let x = s - d_pv;
+                if x <= 0.0 || s <= 0.0 {
+                    continue;
+                }
+                half_x_sq[base + j] = 0.5 * x * x;
+                let ln_x_over_f = (x * inv_f_x).ln();
+                y_dupire[base + j] = ln_x_over_f.clamp(-y_clamp, y_clamp);
+                if has_distinct_y_ssvi {
+                    y_ssvi[base + j] = (ln_x_over_f + y_ssvi_offset).clamp(-y_clamp, y_clamp);
+                }
+            }
+        }
+
+        FrozenLocalVolGeom {
+            n_int,
+            eta: params.eta(),
+            rho: params.rho(),
+            gamma: params.gamma(),
+            denom_floor: self.config.denom_floor,
+            min_lv_sq: self.config.min_local_vol * self.config.min_local_vol,
+            max_lv_sq: self.config.max_local_vol * self.config.max_local_vol,
+            has_distinct_y_ssvi,
+            step_t_eff,
+            half_x_sq,
+            y_dupire,
+            y_ssvi,
         }
     }
 

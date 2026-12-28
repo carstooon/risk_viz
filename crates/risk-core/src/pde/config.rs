@@ -233,6 +233,7 @@ pub struct PdeWorkspace {
     pub(crate) delta_prev: Vec<f64>,
     pub(crate) gamma_curr: Vec<f64>,
     pub(crate) slopes: Vec<f64>,
+    pub(crate) diff_a: Vec<f64>,
     pub(crate) thomas: ThomasWorkspace,
     pub(crate) scratch_sub: PdeSnapshotSet,
 }
@@ -254,6 +255,7 @@ impl PdeWorkspace {
             self.delta_prev.resize(n, 0.0);
             self.gamma_curr.resize(n, 0.0);
             self.slopes.resize(n, 0.0);
+            self.diff_a.resize(n, 0.0);
         }
     }
 }
