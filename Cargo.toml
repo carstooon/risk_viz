@@ -11,6 +11,7 @@ thiserror = "2"
 rayon = "1"
 libm = "0.2"
 criterion = "0.5"
+pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 eframe = "0.38"
 glam = "0.33"
 bytemuck = { version = "1", features = ["derive"] }
@@ -33,3 +34,6 @@ many_single_char_names = "allow"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 must_use_candidate = "allow"
+
+[profile.bench]
+debug = true

@@ -1158,8 +1158,7 @@ fn assemble_tridiag_step(
             let slice = surface.time_slice(f64::midpoint(t_low, t_high));
             for i in 1..n - 1 {
                 let s = grid.nodes[i];
-                let sig = slice.local_vol_at_spot(s);
-                let a = 0.5 * sig * sig * s * s;
+                let a = slice.diffusion_coeff_at_spot(s);
                 let b = drift_rate * s;
                 fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
@@ -1379,16 +1378,13 @@ fn record_snapshot(
         let pv = pchip_eval(&grid.nodes[..n], &ws.v_curr[..n], &ws.slopes[..n], s);
         let delta = grid.interp_linear(&ws.delta_curr[..n], s);
         let gamma = grid.interp_linear(&ws.gamma_curr[..n], s);
-        let sigma_sq = match (market.vol, lv_slice.as_ref()) {
-            (PdeVol::Flat(sigma), _) => sigma * sigma,
-            (PdeVol::Local { .. }, Some(slice)) => {
-                let sig = slice.local_vol_at_spot(s);
-                sig * sig
-            }
-            (PdeVol::Local { ref_vol, .. }, None) => ref_vol * ref_vol,
+        let half_sigma_sq_s_sq = match (market.vol, lv_slice.as_ref()) {
+            (PdeVol::Flat(sigma), _) => 0.5 * sigma * sigma * s * s,
+            (PdeVol::Local { .. }, Some(slice)) => slice.diffusion_coeff_at_spot(s),
+            (PdeVol::Local { ref_vol, .. }, None) => 0.5 * ref_vol * ref_vol * s * s,
         };
         // PDE identity: dV/dt = r * V - (r - q) * S * Delta - 0.5 * sigma^2 * S^2 * Gamma
-        let theta = r * pv - drift_rate * s * delta - 0.5 * sigma_sq * s * s * gamma;
+        let theta = r * pv - drift_rate * s * delta - half_sigma_sq_s_sq * gamma;
         let charm = prev_time.map_or(0.0, |tp| {
             let d_prev = grid.interp_linear(&ws.delta_prev[..n], s);
             (d_prev - delta) / (tp - t_snap)

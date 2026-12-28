@@ -219,7 +219,9 @@ impl LocalVolDiagnostics {
 pub(crate) struct LocalVolTimeSlice {
     d_pv: f64,
     inv_f_x: f64,
-    inv_f_x_ref: f64,
+    y_ssvi_offset: f64,
+    min_lv_sq: f64,
+    max_lv_sq: f64,
     theta: f64,
     theta_prime: f64,
     phi: f64,
@@ -227,10 +229,21 @@ pub(crate) struct LocalVolTimeSlice {
     eta: f64,
     lambda: f64,
     config: LocalVolConfig,
-    sticky_rule: VolStickyRule,
 }
 
 impl LocalVolTimeSlice {
+    /// Evaluates the PDE diffusion coefficient `0.5 * sigma_loc(S, t)^2 * S^2` directly in
+    /// pure-spot variance space (`0.5 * sigma_pure^2 * (S - D_pv)^2`), avoiding the outer
+    /// `sqrt`, squaring, and `x / s` division on the hot path.
+    #[inline]
+    pub(crate) fn diffusion_coeff_at_spot(&self, s: f64) -> f64 {
+        let x = s - self.d_pv;
+        if x <= 0.0 || s <= 0.0 {
+            return 0.0;
+        }
+        0.5 * self.eval_pure_local_var_inner(x, None) * x * x
+    }
+
     /// Evaluates spot Dupire local volatility `sigma_loc(S, t)` on the PDE hot path.
     #[inline]
     pub(crate) fn local_vol_at_spot(&self, s: f64) -> f64 {
@@ -248,12 +261,12 @@ impl LocalVolTimeSlice {
     }
 
     #[inline]
-    fn eval_local_vol_inner(&self, s: f64, mut diag: Option<&mut LocalVolDiagnostics>) -> f64 {
-        let x = s - self.d_pv;
-        if x <= 0.0 || s <= 0.0 {
-            return 0.0;
-        }
-        let pure_vol = if self.eta == 0.0 {
+    fn eval_pure_local_var_inner(
+        &self,
+        x: f64,
+        mut diag: Option<&mut LocalVolDiagnostics>,
+    ) -> f64 {
+        let pure_var = if self.eta == 0.0 {
             let num = self.theta_prime;
             if let Some(d) = diag.as_deref_mut() {
                 d.min_calendar_dw_dt = d.min_calendar_dw_dt.min(num);
@@ -262,16 +275,15 @@ impl LocalVolTimeSlice {
                     d.calendar_clamps += 1;
                 }
             }
-            num.max(0.0).sqrt()
+            num.max(0.0)
         } else {
-            let y_dupire = (x * self.inv_f_x)
-                .ln()
-                .clamp(-self.config.y_clamp, self.config.y_clamp);
-            let y_ssvi = match self.sticky_rule {
-                VolStickyRule::StickyStrike => (x * self.inv_f_x_ref)
-                    .ln()
-                    .clamp(-self.config.y_clamp, self.config.y_clamp),
-                VolStickyRule::StickyLocalVol | VolStickyRule::StickyDelta => y_dupire,
+            let ln_x_over_f = (x * self.inv_f_x).ln();
+            let y_clamp = self.config.y_clamp;
+            let y_dupire = ln_x_over_f.clamp(-y_clamp, y_clamp);
+            let y_ssvi = if self.y_ssvi_offset == 0.0 {
+                y_dupire
+            } else {
+                (ln_x_over_f + self.y_ssvi_offset).clamp(-y_clamp, y_clamp)
             };
             let jet = eval_ssvi_jet_from_slice(
                 y_ssvi,
@@ -292,23 +304,31 @@ impl LocalVolTimeSlice {
                     d.calendar_clamps += 1;
                 }
             }
-            (jet.dw_dt.max(0.0) / g.max(self.config.denom_floor)).sqrt()
+            jet.dw_dt.max(0.0) / g.max(self.config.denom_floor)
         };
 
-        let clamped = if pure_vol < self.config.min_local_vol {
-            if let Some(d) = diag.as_deref_mut() {
+        if pure_var < self.min_lv_sq {
+            if let Some(d) = diag {
                 d.floor_clamps += 1;
             }
-            self.config.min_local_vol
-        } else if pure_vol > self.config.max_local_vol {
-            if let Some(d) = diag.as_deref_mut() {
+            self.min_lv_sq
+        } else if pure_var > self.max_lv_sq {
+            if let Some(d) = diag {
                 d.cap_clamps += 1;
             }
-            self.config.max_local_vol
+            self.max_lv_sq
         } else {
-            pure_vol
-        };
+            pure_var
+        }
+    }
 
+    #[inline]
+    fn eval_local_vol_inner(&self, s: f64, mut diag: Option<&mut LocalVolDiagnostics>) -> f64 {
+        let x = s - self.d_pv;
+        if x <= 0.0 || s <= 0.0 {
+            return 0.0;
+        }
+        let clamped = self.eval_pure_local_var_inner(x, diag.as_deref_mut()).sqrt();
         let spot_lv = if self.d_pv == 0.0 {
             clamped
         } else {
@@ -501,10 +521,17 @@ impl LocalVolSurface {
         let phi = params.phi(theta);
         let lambda = (1.0 - params.gamma()) / (1.0 + theta);
 
+        let y_ssvi_offset = match self.sticky_rule {
+            VolStickyRule::StickyStrike => (f_x / f_x_ref).ln(),
+            VolStickyRule::StickyLocalVol | VolStickyRule::StickyDelta => 0.0,
+        };
+
         LocalVolTimeSlice {
             d_pv,
             inv_f_x: 1.0 / f_x,
-            inv_f_x_ref: 1.0 / f_x_ref,
+            y_ssvi_offset,
+            min_lv_sq: self.config.min_local_vol * self.config.min_local_vol,
+            max_lv_sq: self.config.max_local_vol * self.config.max_local_vol,
             theta,
             theta_prime,
             phi,
@@ -512,7 +539,6 @@ impl LocalVolSurface {
             eta: params.eta(),
             lambda,
             config: self.config,
-            sticky_rule: self.sticky_rule,
         }
     }
 

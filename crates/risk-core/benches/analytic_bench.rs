@@ -82,5 +82,20 @@ fn bench_analytic_evaluation(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_analytic_evaluation);
+#[cfg(unix)]
+fn criterion_config() -> Criterion {
+    use pprof::criterion::{Output, PProfProfiler};
+    Criterion::default().with_profiler(PProfProfiler::new(997, Output::Flamegraph(None)))
+}
+
+#[cfg(not(unix))]
+fn criterion_config() -> Criterion {
+    Criterion::default()
+}
+
+criterion_group! {
+    name = benches;
+    config = criterion_config();
+    targets = bench_analytic_evaluation
+}
 criterion_main!(benches);

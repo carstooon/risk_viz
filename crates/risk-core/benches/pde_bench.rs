@@ -321,10 +321,20 @@ fn bench_pde_local_vol_ui_paths(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(
-    benches,
-    bench_pde_flat_vol,
-    bench_pde_local_vol,
-    bench_pde_local_vol_ui_paths
-);
+#[cfg(unix)]
+fn criterion_config() -> Criterion {
+    use pprof::criterion::{Output, PProfProfiler};
+    Criterion::default().with_profiler(PProfProfiler::new(997, Output::Flamegraph(None)))
+}
+
+#[cfg(not(unix))]
+fn criterion_config() -> Criterion {
+    Criterion::default()
+}
+
+criterion_group! {
+    name = benches;
+    config = criterion_config();
+    targets = bench_pde_flat_vol, bench_pde_local_vol, bench_pde_local_vol_ui_paths
+}
 criterion_main!(benches);

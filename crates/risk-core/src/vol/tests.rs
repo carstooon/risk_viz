@@ -14,8 +14,9 @@ use crate::{
         TimeToMaturity, Volatility,
     },
     vol::{
-        AtmVarianceCurve, ImpliedVolSurface, LocalVolConfig, LocalVolSurface, SsviParams, VolQuote,
-        VolStickyRule, black76_implied_vol, black76_price, reference_local_vol_market,
+        AtmVarianceCurve, ImpliedVolSurface, LocalVolConfig, LocalVolDiagnostics, LocalVolSurface,
+        SsviParams, VolQuote, VolStickyRule, black76_implied_vol, black76_price,
+        implied::eval_ssvi_jet_from_slice, reference_local_vol_market,
     },
 };
 
@@ -546,5 +547,96 @@ fn exotic_issuer_portfolio_under_dupire_local_vol_hedges_and_evaluates_all_metri
             st.values.iter().all(|v| v.is_finite()),
             "non-finite SpotVsTime cell for {metric:?}"
         );
+    }
+}
+
+#[test]
+fn local_vol_time_slice_diffusion_and_sticky_strike_offset_match_direct_formula() {
+    let mkt = reference_local_vol_market().unwrap();
+    let iv = mkt.vol_surface.clone().unwrap();
+    let cfg = LocalVolConfig::DEFAULT;
+    let spots = [0.5, 2.0, 4.5, 6.0, 10.0, 75.0, 100.0, 125.0, 180.0];
+    let times = [0.01, 0.25, 0.5, 1.0];
+
+    for rule in VolStickyRule::ALL {
+        let base_lv = LocalVolSurface::from_market(iv.clone(), &mkt, rule, cfg).unwrap();
+        let reanchored = base_lv.reanchor(Spot::new(112.5).unwrap()).unwrap();
+
+        for lv in [&base_lv, &reanchored] {
+            for &t in &times {
+                let slice = lv.time_slice(t);
+                let t_eff = t.max(cfg.min_time());
+                let g_t = lv.pure_growth(t_eff);
+                let d_pv = lv.pure_div_pv(t_eff);
+                let f_x = ((lv.scenario_spot().value() - lv.d_pv_0()) * g_t).max(1e-12);
+                let f_x_ref = ((lv.ref_spot().value() - lv.d_pv_0()) * g_t).max(1e-12);
+                let atm = iv.atm_curve();
+                let params = iv.params();
+                let theta = atm.total_variance_raw(t_eff).max(1e-12);
+                let theta_prime = atm.forward_variance_raw(t_eff);
+                let phi = params.phi(theta);
+                let lambda = (1.0 - params.gamma()) / (1.0 + theta);
+
+                for &s in &spots {
+                    let sig = slice.local_vol_at_spot(s);
+                    let mut diag = LocalVolDiagnostics {
+                        min_local_vol: f64::INFINITY,
+                        max_local_vol: f64::NEG_INFINITY,
+                        min_butterfly_denom: f64::INFINITY,
+                        min_calendar_dw_dt: f64::INFINITY,
+                        floor_clamps: 0,
+                        cap_clamps: 0,
+                        denom_regularizations: 0,
+                        calendar_clamps: 0,
+                    };
+                    let sig_diag = slice.local_vol_at_spot_with_diag(s, &mut diag);
+                    assert!(
+                        (sig - sig_diag).abs() <= 1e-14,
+                        "diag mismatch for {rule:?} t={t} s={s}: {sig} vs {sig_diag}"
+                    );
+
+                    let diff = slice.diffusion_coeff_at_spot(s);
+                    let expected_diff = 0.5 * sig * sig * s * s;
+                    let tol = 1e-12 * expected_diff.abs().max(1.0);
+                    assert!(
+                        (diff - expected_diff).abs() <= tol,
+                        "diffusion mismatch for {rule:?} t={t} s={s}: {diff} vs {expected_diff}"
+                    );
+
+                    // Cross-check StickyStrike against direct `(x / f_x_ref).ln()` computation.
+                    if rule == VolStickyRule::StickyStrike {
+                        let x = s - d_pv;
+                        let expected_sig = if x <= 0.0 || s <= 0.0 {
+                            0.0
+                        } else {
+                            let y_dupire = (x / f_x).ln().clamp(-cfg.y_clamp(), cfg.y_clamp());
+                            let y_ssvi = (x / f_x_ref).ln().clamp(-cfg.y_clamp(), cfg.y_clamp());
+                            let jet = eval_ssvi_jet_from_slice(
+                                y_ssvi,
+                                theta,
+                                theta_prime,
+                                phi,
+                                params.rho(),
+                                lambda,
+                            );
+                            let g = ImpliedVolSurface::butterfly_denom(y_dupire, jet);
+                            let pure_vol = (jet.dw_dt.max(0.0) / g.max(cfg.denom_floor()))
+                                .sqrt()
+                                .clamp(cfg.min_local_vol(), cfg.max_local_vol());
+                            if d_pv == 0.0 {
+                                pure_vol
+                            } else {
+                                pure_vol * (x / s)
+                            }
+                        };
+                        let vtol = 1e-12 * expected_sig.abs().max(1.0);
+                        assert!(
+                            (sig - expected_sig).abs() <= vtol,
+                            "StickyStrike mismatch t={t} s={s}: {sig} vs {expected_sig}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

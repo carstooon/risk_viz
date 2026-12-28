@@ -572,9 +572,9 @@ impl ImpliedVolSurface {
     /// Gatheral's butterfly-density denominator `g(y, t)` evaluated at Dupire log-moneyness `y_dupire`.
     #[inline]
     pub fn butterfly_denom(y_dupire: f64, jet: TotalVarianceJet) -> f64 {
-        let w = jet.w.max(THETA_FLOOR);
-        let term1 = 1.0 - y_dupire * jet.dw_dy / (2.0 * w);
-        term1 * term1 - 0.25 * jet.dw_dy * jet.dw_dy * (1.0 / w + 0.25) + 0.5 * jet.d2w_dy2
+        let inv_w = 1.0 / jet.w.max(THETA_FLOOR);
+        let term1 = 1.0 - 0.5 * y_dupire * jet.dw_dy * inv_w;
+        term1 * term1 - 0.25 * jet.dw_dy * jet.dw_dy * (inv_w + 0.25) + 0.5 * jet.d2w_dy2
     }
 
     /// Scans a uniform `(y, t)` grid for calendar (`dw/dt < 0`) and butterfly (`g(y, t) <= 0`)
@@ -723,11 +723,12 @@ pub(crate) fn eval_ssvi_jet_from_slice(
         (one_m_rho2 * p * p + 2.0 * rp + 1.0) / (r - rp)
     };
     let w = (0.5 * theta * (1.0 + r_plus_rp)).max(THETA_FLOOR);
-    let z_over_r = z / r;
+    let inv_r = 1.0 / r;
+    let z_over_r = z * inv_r;
     let dw_dy = 0.5 * theta * phi * (rho + z_over_r);
-    let r3 = r * r * r;
-    let d2w_dy2 = 0.5 * theta * phi * phi * one_m_rho2 / r3;
-    let dw_dtheta = 0.5 * (1.0 + (1.0 + rp) / r + lambda * p * (rho + z_over_r));
+    let inv_r3 = inv_r * inv_r * inv_r;
+    let d2w_dy2 = 0.5 * theta * phi * phi * one_m_rho2 * inv_r3;
+    let dw_dtheta = 0.5 * (1.0 + (1.0 + rp) * inv_r + lambda * p * (rho + z_over_r));
     let dw_dt = dw_dtheta * theta_prime;
 
     TotalVarianceJet {
