@@ -5,7 +5,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use risk_core::RiskSurface;
 
-use crate::colormap::diverging_rgb;
+use crate::colormap::{diverging_rgb, sequential_rgb};
 
 /// Vertex layout for the 3D risk surface heightfield.
 #[repr(C)]
@@ -50,13 +50,23 @@ impl Default for MeshOptions {
     }
 }
 
+/// Display scale mapping raw surface values onto world height `[-height_scale, +height_scale]`
+/// and vertex colors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DisplayScale {
+    /// Zero-centered symmetric range `[-scale_abs, +scale_abs]` for signed risk metrics.
+    Diverging { scale_abs: f32 },
+    /// Positive range `[min, max]` for strictly positive volatility surfaces.
+    Sequential { min: f32, max: f32 },
+}
+
 /// CPU-side triangle mesh built from a [`RiskSurface`].
 #[derive(Debug, Clone)]
 pub struct SurfaceMesh {
     pub vertices: Vec<SurfaceVertex>,
     pub indices: Vec<u32>,
-    /// Symmetric absolute display scale corresponding to `[-1, +1]` in the colormap.
-    pub display_scale_abs: f32,
+    /// Value range corresponding to `[-height_scale, +height_scale]` and the colormap.
+    pub display_scale: DisplayScale,
 }
 
 /// Builds a smooth, lit 3D heightfield mesh from `surface`.
@@ -67,18 +77,25 @@ pub fn build_surface_mesh(surface: &RiskSurface, options: MeshOptions) -> Surfac
         return SurfaceMesh {
             vertices: Vec::new(),
             indices: Vec::new(),
-            display_scale_abs: 1.0,
+            display_scale: DisplayScale::Diverging { scale_abs: 1.0 },
         };
     }
 
-    let scale_abs = compute_display_scale(&surface.values, options.clamp_outliers);
-    let inv_scale = 1.0 / scale_abs;
+    let is_vol = surface.kind.is_volatility_surface();
+    let display_scale = if is_vol {
+        let (min, max) = compute_sequential_range(&surface.values, options.clamp_outliers);
+        DisplayScale::Sequential { min, max }
+    } else {
+        DisplayScale::Diverging {
+            scale_abs: compute_display_scale(&surface.values, options.clamp_outliers),
+        }
+    };
     let h_scale = options.height_scale;
 
     let inv_nx = 1.0 / (nx - 1) as f32;
     let inv_ny = 1.0 / (ny - 1) as f32;
 
-    // Precompute world positions and signed normalized values in row-major order.
+    // Precompute world positions and normalized values in row-major order.
     let mut positions = Vec::with_capacity(nx * ny);
     let mut norms = Vec::with_capacity(nx * ny);
     for iy in 0..ny {
@@ -86,13 +103,26 @@ pub fn build_surface_mesh(surface: &RiskSurface, options: MeshOptions) -> Surfac
         for ix in 0..nx {
             let x = -1.0 + 2.0 * (ix as f32 * inv_nx);
             let raw = surface.values[iy * nx + ix];
-            let signed_norm = if raw.is_finite() {
-                (raw * inv_scale).clamp(-1.0, 1.0)
-            } else {
-                0.0
+            let (y_norm, color_param) = match display_scale {
+                DisplayScale::Diverging { scale_abs } => {
+                    let s = if raw.is_finite() {
+                        (raw / scale_abs).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    (s, s)
+                }
+                DisplayScale::Sequential { min, max } => {
+                    let t = if raw.is_finite() {
+                        ((raw - min) / (max - min)).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    (-1.0 + 2.0 * t, t)
+                }
             };
-            positions.push(Vec3::new(x, signed_norm * h_scale, z));
-            norms.push(signed_norm);
+            positions.push(Vec3::new(x, y_norm * h_scale, z));
+            norms.push(color_param);
         }
     }
 
@@ -111,13 +141,17 @@ pub fn build_surface_mesh(surface: &RiskSurface, options: MeshOptions) -> Surfac
             let normal = dp_dz.cross(dp_dx).normalize_or(Vec3::Y);
 
             let idx = iy * nx + ix;
-            let s = norms[idx];
+            let p = norms[idx];
+            let (color, signed_norm) = match display_scale {
+                DisplayScale::Diverging { .. } => (diverging_rgb(p), p),
+                DisplayScale::Sequential { .. } => (sequential_rgb(p), 1.0),
+            };
             vertices.push(SurfaceVertex {
                 position: positions[idx].to_array(),
                 normal: normal.to_array(),
-                color: diverging_rgb(s),
+                color,
                 grid_uv: [ix as f32, iy as f32],
-                signed_norm: s,
+                signed_norm,
             });
         }
     }
@@ -144,8 +178,38 @@ pub fn build_surface_mesh(surface: &RiskSurface, options: MeshOptions) -> Surfac
     SurfaceMesh {
         vertices,
         indices,
-        display_scale_abs: scale_abs,
+        display_scale,
     }
+}
+
+/// Computes a positive `[min, max]` display range (`max > min`) for sequential volatility surfaces.
+fn compute_sequential_range(values: &[f32], clamp_outliers: bool) -> (f32, f32) {
+    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return (0.0, 1.0);
+    }
+    let (mut lo, mut hi) = if clamp_outliers && finite.len() >= 10 {
+        let lo_idx = ((finite.len() - 1) * 15) / 1000;
+        let hi_idx = ((finite.len() - 1) * 985) / 1000;
+        let (_, lo_v, _) = finite.select_nth_unstable_by(lo_idx, f32::total_cmp);
+        let lo_val = *lo_v;
+        let (_, hi_v, _) = finite.select_nth_unstable_by(hi_idx, f32::total_cmp);
+        (lo_val, *hi_v)
+    } else {
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in &finite {
+            min_v = min_v.min(v);
+            max_v = max_v.max(v);
+        }
+        (min_v, max_v)
+    };
+    if (hi - lo) < 0.5 {
+        let mid = f32::midpoint(lo, hi);
+        lo = (mid - 0.5).max(0.0);
+        hi = mid + 0.5;
+    }
+    (lo, hi)
 }
 
 /// Computes a positive symmetric display scale `> 0` for mapping raw values to `[-1, 1]`.
@@ -283,7 +347,7 @@ pub fn build_reference_grid(height_scale: f32) -> Vec<LineVertex> {
 
 #[cfg(test)]
 mod tests {
-    use risk_core::RiskMetric;
+    use risk_core::{RiskMetric, SurfaceKind};
 
     use super::*;
 
@@ -292,7 +356,7 @@ mod tests {
         let nx = 5;
         let ny = 4;
         let surface = RiskSurface {
-            metric: RiskMetric::Delta,
+            kind: SurfaceKind::RiskMetric(RiskMetric::Delta),
             x_label: "Spot",
             y_label: "Volatility",
             z_label: "Delta",
@@ -329,7 +393,7 @@ mod tests {
         let mut values = vec![1.0_f32; 100];
         values[50] = 500.0;
         let surface = RiskSurface {
-            metric: RiskMetric::Gamma,
+            kind: SurfaceKind::RiskMetric(RiskMetric::Gamma),
             x_label: "Spot",
             y_label: "Time",
             z_label: "Gamma",
@@ -355,7 +419,13 @@ mod tests {
             },
         );
 
-        assert!((unclamped.display_scale_abs - 500.0).abs() < 1e-3);
-        assert!((clamped.display_scale_abs - 1.0).abs() < 1e-3);
+        let DisplayScale::Diverging { scale_abs: s_un } = unclamped.display_scale else {
+            panic!("expected diverging scale");
+        };
+        let DisplayScale::Diverging { scale_abs: s_cl } = clamped.display_scale else {
+            panic!("expected diverging scale");
+        };
+        assert!((s_un - 500.0).abs() < 1e-3);
+        assert!((s_cl - 1.0).abs() < 1e-3);
     }
 }

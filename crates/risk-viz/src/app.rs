@@ -6,15 +6,15 @@ use std::time::Instant;
 use eframe::egui::{self, Color32, CornerRadius, Sense, Vec2};
 use eframe::egui_wgpu;
 use risk_core::{
-    AtmVarianceCurve, DividendPolicy, Greeks, ImpliedVolSurface, LocalVolConfig,
-    LocalVolDiagnostics, LocalVolSurface, MarketData, NonNegativeAxis, PdeConfig, Portfolio,
-    PositiveAxis, PricingEngine as CorePricingEngine, Rate, RiskMetric, RiskSurface, SsviParams,
-    SurfaceAxes, TimeAdvance, VolStickyRule, Volatility, evaluate_implied_vol_surface,
+    AtmVarianceCurve, CashDividend, DividendPolicy, DividendSchedule, Greeks, ImpliedVolSurface,
+    LocalVolConfig, LocalVolDiagnostics, LocalVolSurface, MarketData, NonNegativeAxis, PdeConfig,
+    Portfolio, PositiveAxis, PricingEngine as CorePricingEngine, Rate, RiskMetric, RiskSurface,
+    SsviParams, SurfaceAxes, TimeAdvance, VolStickyRule, Volatility, evaluate_implied_vol_surface,
     evaluate_local_vol_surface, evaluate_surface, price_portfolio_with_engine, reference_market,
 };
 
 use crate::camera::OrbitCamera;
-use crate::mesh::{MeshOptions, SurfaceMesh, build_surface_mesh};
+use crate::mesh::{DisplayScale, MeshOptions, SurfaceMesh, build_surface_mesh};
 use crate::overlay::{
     AxisMode, OverlayContext, draw_3d_axis_labels, draw_colorbar, draw_start_point_marker,
     draw_viewport_overlay,
@@ -76,6 +76,7 @@ struct ComputeParams {
     vol_model: VolModelChoice,
     view_mode: SurfaceViewMode,
     sticky_rule: VolStickyRule,
+    ssvi_term_structure: bool,
     ssvi_atm_vol_pct: f64,
     ssvi_rho: f64,
     ssvi_eta: f64,
@@ -137,6 +138,7 @@ impl Default for ComputeParams {
             vol_model: VolModelChoice::DupireLocalVol,
             view_mode: SurfaceViewMode::PortfolioRisk,
             sticky_rule: VolStickyRule::StickyStrike,
+            ssvi_term_structure: true,
             ssvi_atm_vol_pct: 20.0,
             ssvi_rho: eq.rho(),
             ssvi_eta: eq.eta(),
@@ -176,9 +178,31 @@ impl Default for DisplayOptions {
     }
 }
 
+/// Editable row for a discrete cash dividend in the side-panel editor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DividendDraft {
+    ex_time: f64,
+    amount: f64,
+}
+
+impl DividendDraft {
+    fn from_schedule(schedule: &DividendSchedule) -> Vec<Self> {
+        schedule
+            .as_slice()
+            .iter()
+            .map(|d| Self {
+                ex_time: d.ex_time(),
+                amount: d.amount(),
+            })
+            .collect()
+    }
+}
+
 /// Real-time 3D portfolio risk landscape application.
 pub struct RiskVizApp {
     base_market: MarketData,
+    effective_market: MarketData,
+    dividend_drafts: Vec<DividendDraft>,
     portfolio_manager: PortfolioManager,
     show_portfolio_manager: bool,
     portfolio: Portfolio,
@@ -217,6 +241,7 @@ impl RiskVizApp {
     /// Returns an error string if the initial reference market/portfolio fails validation.
     pub fn try_new() -> Result<Self, String> {
         let base_market = reference_market().map_err(|e| e.to_string())?;
+        let dividend_drafts = DividendDraft::from_schedule(&base_market.dividends);
         let compute = ComputeParams::default();
         let display = DisplayOptions::default();
         let pde_cfg = compute.pde_config();
@@ -241,6 +266,8 @@ impl RiskVizApp {
 
         Ok(Self {
             base_market,
+            effective_market: init_market,
+            dividend_drafts,
             portfolio_manager,
             show_portfolio_manager: false,
             portfolio,
@@ -273,21 +300,26 @@ impl RiskVizApp {
             .core_engine(self.portfolio_manager.has_exotics())
     }
 
-    fn effective_market(&self) -> Result<MarketData, risk_core::DomainError> {
-        build_effective_market(&self.base_market, self.compute)
+    fn sync_effective_market(&mut self) -> bool {
+        match build_effective_market(&self.base_market, self.compute) {
+            Ok(m) => {
+                self.effective_market = m;
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                false
+            }
+        }
     }
 
     fn recompute_start_greeks(&mut self) {
-        let market = match self.effective_market() {
-            Ok(m) => m,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                return;
-            }
-        };
+        if !self.sync_effective_market() {
+            return;
+        }
         match price_portfolio_with_engine(
             &self.portfolio,
-            &market,
+            &self.effective_market,
             TimeAdvance::ZERO,
             self.core_engine(),
         ) {
@@ -302,15 +334,14 @@ impl RiskVizApp {
         {
             self.compute.engine = EngineChoice::Pde;
         }
-        let market = match self.effective_market() {
-            Ok(m) => m,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                return;
-            }
-        };
+        if !self.sync_effective_market() {
+            return;
+        }
         let engine = self.core_engine();
-        match self.portfolio_manager.build_portfolio(&market, engine) {
+        match self
+            .portfolio_manager
+            .build_portfolio(&self.effective_market, engine)
+        {
             Ok(portfolio) => {
                 self.portfolio = portfolio;
                 self.recompute_start_greeks();
@@ -323,15 +354,16 @@ impl RiskVizApp {
     }
 
     fn recompute_surface(&mut self) {
-        let market = match self.effective_market() {
-            Ok(m) => m,
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                return;
-            }
-        };
-        self.last_lv_diag = compute_lv_diagnostics(&market, self.compute);
-        match compute_surface(&self.portfolio, &market, self.compute, self.core_engine()) {
+        if !self.sync_effective_market() {
+            return;
+        }
+        self.last_lv_diag = compute_lv_diagnostics(&self.effective_market, self.compute);
+        match compute_surface(
+            &self.portfolio,
+            &self.effective_market,
+            self.compute,
+            self.core_engine(),
+        ) {
             Ok((surface, compute_ms)) => {
                 self.surface = surface;
                 self.last_compute_ms = compute_ms;
@@ -384,7 +416,11 @@ impl RiskVizApp {
             ui.separator();
 
             self.draw_scenario_controls(ui);
-            ui.add_space(8.0);
+            ui.add_space(6.0);
+            ui.separator();
+
+            self.draw_dividend_controls(ui);
+            ui.add_space(6.0);
             ui.separator();
 
             self.draw_display_controls(ui);
@@ -408,6 +444,7 @@ impl RiskVizApp {
                 || self.compute.engine != prev_compute.engine
                 || self.compute.vol_model != prev_compute.vol_model
                 || self.compute.sticky_rule != prev_compute.sticky_rule
+                || self.compute.ssvi_term_structure != prev_compute.ssvi_term_structure
                 || (self.compute.ssvi_atm_vol_pct - prev_compute.ssvi_atm_vol_pct).abs() > 1e-9
                 || (self.compute.ssvi_rho - prev_compute.ssvi_rho).abs() > 1e-9
                 || (self.compute.ssvi_eta - prev_compute.ssvi_eta).abs() > 1e-9
@@ -488,6 +525,11 @@ impl RiskVizApp {
     }
 
     fn draw_ssvi_sliders(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("ATM Curve:");
+            ui.selectable_value(&mut self.compute.ssvi_term_structure, false, "Flat");
+            ui.selectable_value(&mut self.compute.ssvi_term_structure, true, "Term Struct");
+        });
         ui.add(
             egui::Slider::new(&mut self.compute.ssvi_atm_vol_pct, 5.0..=60.0)
                 .text("ATM Vol (%)")
@@ -691,11 +733,22 @@ impl RiskVizApp {
                 self.draw_time_travel_controls(ui);
             }
             AxisMode::SpotVsTime | AxisMode::StrikeVsMaturity => {
-                ui.add(
-                    egui::Slider::new(&mut self.compute.fixed_vol_pct, 5.0..=80.0)
-                        .text("Flat Vol (%)")
-                        .fixed_decimals(1),
-                );
+                if self.compute.vol_model == VolModelChoice::Flat {
+                    ui.add(
+                        egui::Slider::new(&mut self.compute.fixed_vol_pct, 5.0..=80.0)
+                            .text("Flat Vol (%)")
+                            .fixed_decimals(1),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "ATM Vol: {:.1}% (controlled above)",
+                            self.compute.ssvi_atm_vol_pct
+                        ))
+                        .small()
+                        .color(Color32::from_gray(160)),
+                    );
+                }
                 ui.add(
                     egui::Slider::new(&mut self.compute.time_max, 0.05..=0.98)
                         .text("Max dt (yr)")
@@ -785,6 +838,128 @@ impl RiskVizApp {
         events.into_iter().map(|(t, label)| (label, t)).collect()
     }
 
+    fn draw_dividend_controls(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        let mut remove_idx: Option<usize> = None;
+        let header = format!("Dividends ({})", self.dividend_drafts.len());
+
+        egui::CollapsingHeader::new(egui::RichText::new(header).strong())
+            .default_open(false)
+            .show(ui, |ui| {
+                if self.dividend_drafts.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No discrete cash dividends.")
+                            .small()
+                            .color(Color32::from_gray(160)),
+                    );
+                } else {
+                    egui::Grid::new("dividend_editor_grid")
+                        .num_columns(4)
+                        .spacing([6.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("#").small());
+                            ui.label(egui::RichText::new("t (yr)").small());
+                            ui.label(egui::RichText::new("Amount").small());
+                            ui.label("");
+                            ui.end_row();
+
+                            for (idx, draft) in self.dividend_drafts.iter_mut().enumerate() {
+                                ui.label(egui::RichText::new(format!("D{}", idx + 1)).small());
+                                let t_resp = ui.add(
+                                    egui::DragValue::new(&mut draft.ex_time)
+                                        .range(0.01..=5.0)
+                                        .speed(0.01)
+                                        .fixed_decimals(2),
+                                );
+                                let amt_resp = ui.add(
+                                    egui::DragValue::new(&mut draft.amount)
+                                        .range(0.0..=50.0)
+                                        .speed(0.1)
+                                        .fixed_decimals(2),
+                                );
+                                if t_resp.changed() || amt_resp.changed() {
+                                    changed = true;
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Remove dividend")
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                                ui.end_row();
+                            }
+                        });
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.small_button("+ Add").clicked() {
+                        let next_t = self
+                            .dividend_drafts
+                            .iter()
+                            .map(|d| d.ex_time)
+                            .fold(0.0_f64, f64::max)
+                            + 0.25;
+                        self.dividend_drafts.push(DividendDraft {
+                            ex_time: next_t.min(5.0),
+                            amount: 2.0,
+                        });
+                        changed = true;
+                    }
+                    if !self.dividend_drafts.is_empty() && ui.small_button("Clear").clicked() {
+                        self.dividend_drafts.clear();
+                        changed = true;
+                    }
+                    if ui.small_button("Reset").clicked() {
+                        match reference_market() {
+                            Ok(ref_mkt) => {
+                                self.dividend_drafts =
+                                    DividendDraft::from_schedule(&ref_mkt.dividends);
+                                changed = true;
+                            }
+                            Err(err) => self.last_error = Some(err.to_string()),
+                        }
+                    }
+                });
+            });
+
+        if let Some(idx) = remove_idx {
+            self.dividend_drafts.remove(idx);
+            changed = true;
+        }
+        if changed {
+            self.apply_dividend_drafts();
+        }
+    }
+
+    fn apply_dividend_drafts(&mut self) {
+        let mut sorted = self.dividend_drafts.clone();
+        sorted.sort_by(|a, b| a.ex_time.total_cmp(&b.ex_time));
+
+        let mut divs = Vec::with_capacity(sorted.len());
+        for row in &sorted {
+            match CashDividend::new(row.ex_time, row.amount) {
+                Ok(d) => divs.push(d),
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    return;
+                }
+            }
+        }
+
+        match DividendSchedule::new(divs) {
+            Ok(schedule) => {
+                self.dividend_drafts = sorted;
+                self.base_market.dividends = schedule;
+                self.rebuild_portfolio_and_surface();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+    }
+
     fn draw_display_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("3D Display").strong());
         ui.add(
@@ -835,10 +1010,18 @@ impl RiskVizApp {
 
             ui.separator();
 
-            let scale = self.mesh.display_scale_abs;
-            ui.monospace(format!("-{scale:.3}"));
-            draw_colorbar(ui, Vec2::new(150.0, 14.0));
-            ui.monospace(format!("+{scale:.3}"));
+            match self.mesh.display_scale {
+                DisplayScale::Diverging { scale_abs } => {
+                    ui.monospace(format!("-{scale_abs:.3}"));
+                    draw_colorbar(ui, Vec2::new(150.0, 14.0), self.mesh.display_scale);
+                    ui.monospace(format!("+{scale_abs:.3}"));
+                }
+                DisplayScale::Sequential { min, max } => {
+                    ui.monospace(format!("{min:.1}%"));
+                    draw_colorbar(ui, Vec2::new(150.0, 14.0), self.mesh.display_scale);
+                    ui.monospace(format!("{max:.1}%"));
+                }
+            }
 
             ui.separator();
             ui.monospace(format!(
@@ -891,7 +1074,7 @@ impl RiskVizApp {
                 } else {
                     0.0
                 },
-                if self.display.show_zero_contour {
+                if self.display.show_zero_contour && !self.surface.kind.is_volatility_surface() {
                     1.0
                 } else {
                     0.0
@@ -918,13 +1101,13 @@ impl RiskVizApp {
             surface: &self.surface,
             axis_mode: self.compute.overlay_axis_mode(),
             height_scale: self.display.mesh_options.height_scale,
-            scale_abs: self.mesh.display_scale_abs,
+            display_scale: self.mesh.display_scale,
         };
         if self.display.show_ref_grid {
             draw_3d_axis_labels(ui, &overlay_ctx);
         }
-        draw_start_point_marker(ui, &overlay_ctx, &self.base_market);
-        draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale_abs);
+        draw_start_point_marker(ui, &overlay_ctx, &self.effective_market);
+        draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale);
     }
 
     fn draw_portfolio_panel_summary(&mut self, ui: &mut egui::Ui) {
@@ -973,7 +1156,7 @@ impl RiskVizApp {
                 let pde_cfg = self.compute.pde_config();
                 match self
                     .portfolio_manager
-                    .reset_to_exotic_reference(&self.base_market, pde_cfg)
+                    .reset_to_exotic_reference(&self.effective_market, pde_cfg)
                 {
                     Ok(()) => self.rebuild_portfolio_and_surface(),
                     Err(err) => self.last_error = Some(err.to_string()),
@@ -992,8 +1175,11 @@ impl eframe::App for RiskVizApp {
             self.smoothed_frame_ms = 0.90 * self.smoothed_frame_ms + 0.10 * dt_ms;
         }
 
-        // Animated time-travel scrubbing in SpotVsVol mode
-        if self.playing_time && self.compute.axis_mode == AxisMode::SpotVsVol {
+        // Animated time-travel scrubbing in PortfolioRisk SpotVsVol mode
+        if self.playing_time
+            && self.compute.axis_mode == AxisMode::SpotVsVol
+            && self.compute.view_mode == SurfaceViewMode::PortfolioRisk
+        {
             let dt_yr = (dt_ms.clamp(0.0, 100.0) * 1e-3) * self.time_play_speed;
             if dt_yr > 0.0 {
                 let next_t = self.compute.time_advance + dt_yr;
@@ -1028,20 +1214,19 @@ impl eframe::App for RiskVizApp {
                 self.draw_viewport(ui);
             });
 
-        let engine = self.core_engine();
-        let pde_cfg = self.compute.pde_config();
-        let eff_market = self
-            .effective_market()
-            .unwrap_or_else(|_| self.base_market.clone());
-        if self.portfolio_manager.show_window(
-            ui.ctx(),
-            &mut self.show_portfolio_manager,
-            &eff_market,
-            self.start_greeks,
-            engine,
-            pde_cfg,
-        ) {
-            self.rebuild_portfolio_and_surface();
+        if self.show_portfolio_manager {
+            let engine = self.core_engine();
+            let pde_cfg = self.compute.pde_config();
+            if self.portfolio_manager.show_window(
+                ui.ctx(),
+                &mut self.show_portfolio_manager,
+                &self.effective_market,
+                self.start_greeks,
+                engine,
+                pde_cfg,
+            ) {
+                self.rebuild_portfolio_and_surface();
+            }
         }
     }
 }
@@ -1058,7 +1243,11 @@ fn build_effective_market(
     if params.vol_model == VolModelChoice::DupireLocalVol {
         let atm_vol = Volatility::new(params.ssvi_atm_vol_pct * 0.01)?;
         let ssvi_params = SsviParams::new(params.ssvi_rho, params.ssvi_eta, params.ssvi_gamma)?;
-        let iv = ImpliedVolSurface::new(AtmVarianceCurve::flat(atm_vol), ssvi_params);
+        let iv = if params.ssvi_term_structure {
+            ImpliedVolSurface::reference_equity_smile(atm_vol)?.with_params(ssvi_params)
+        } else {
+            ImpliedVolSurface::new(AtmVarianceCurve::flat(atm_vol), ssvi_params)
+        };
         market.flat_vol = atm_vol;
         market = market.with_vol_surface(iv);
     }
@@ -1080,12 +1269,9 @@ fn compute_lv_diagnostics(
         LocalVolConfig::default(),
     )
     .ok()?;
-    Some(lv.diagnose(
-        (params.spot_min, params.spot_max),
-        (0.02, params.time_max.max(0.5)),
-        25,
-        16,
-    ))
+    let spot_axis = PositiveAxis::new(params.spot_min, params.spot_max, 25).ok()?;
+    let time_axis = PositiveAxis::new(0.02, params.time_max.max(0.5), 16).ok()?;
+    Some(lv.diagnose(spot_axis, time_axis))
 }
 
 fn compute_surface(
@@ -1097,76 +1283,58 @@ fn compute_surface(
     let spot = PositiveAxis::new(params.spot_min, params.spot_max, params.grid_steps)?;
     let t0 = Instant::now();
 
-    let surface = if params.vol_model == VolModelChoice::DupireLocalVol {
-        match params.view_mode {
-            SurfaceViewMode::ImpliedVol => {
-                let iv = market
-                    .vol_surface
-                    .as_ref()
-                    .ok_or(risk_core::DomainError::PdeFailure {
-                        reason: "missing implied volatility surface for IV view",
-                    })?;
-                let mat = PositiveAxis::new(0.05, params.time_max.max(0.25), params.grid_steps)?;
-                evaluate_implied_vol_surface(iv, market, spot, mat)?
-            }
-            SurfaceViewMode::LocalVol => {
-                let iv = market
-                    .vol_surface
-                    .as_ref()
-                    .ok_or(risk_core::DomainError::PdeFailure {
-                        reason: "missing implied volatility surface for Local Vol view",
-                    })?;
-                let lv = LocalVolSurface::from_market(
-                    iv.clone(),
-                    market,
-                    params.sticky_rule,
-                    LocalVolConfig::default(),
-                )?;
-                let time = PositiveAxis::new(0.02, params.time_max.max(0.25), params.grid_steps)?;
-                evaluate_local_vol_surface(&lv, spot, time)
-            }
-            SurfaceViewMode::PortfolioRisk => {
-                let axes = match params.axis_mode {
-                    AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
-                        spot,
-                        vol: PositiveAxis::new(
-                            params.vol_min_pct * 0.01,
-                            params.vol_max_pct * 0.01,
-                            params.grid_steps,
-                        )?,
-                        time_advance: TimeAdvance::new(params.time_advance)?,
-                    },
-                    AxisMode::SpotVsTime | AxisMode::StrikeVsMaturity => SurfaceAxes::SpotVsTime {
-                        spot,
-                        time_advance: NonNegativeAxis::new(
-                            0.0,
-                            params.time_max,
-                            params.grid_steps,
-                        )?,
-                        vol: Volatility::new(params.ssvi_atm_vol_pct * 0.01)?,
-                    },
-                };
-                evaluate_surface(portfolio, market, &axes, params.metric, engine)?
-            }
+    let surface = match (params.vol_model, params.view_mode) {
+        (VolModelChoice::DupireLocalVol, SurfaceViewMode::ImpliedVol) => {
+            let iv = market
+                .vol_surface
+                .as_ref()
+                .ok_or(risk_core::DomainError::PdeFailure {
+                    reason: "missing implied volatility surface for IV view",
+                })?;
+            let mat = PositiveAxis::new(0.05, params.time_max.max(0.25), params.grid_steps)?;
+            evaluate_implied_vol_surface(iv, market, spot, mat)?
         }
-    } else {
-        let axes = match params.axis_mode {
-            AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
-                spot,
-                vol: PositiveAxis::new(
-                    params.vol_min_pct * 0.01,
-                    params.vol_max_pct * 0.01,
-                    params.grid_steps,
-                )?,
-                time_advance: TimeAdvance::new(params.time_advance)?,
-            },
-            AxisMode::SpotVsTime | AxisMode::StrikeVsMaturity => SurfaceAxes::SpotVsTime {
-                spot,
-                time_advance: NonNegativeAxis::new(0.0, params.time_max, params.grid_steps)?,
-                vol: Volatility::new(params.fixed_vol_pct * 0.01)?,
-            },
-        };
-        evaluate_surface(portfolio, market, &axes, params.metric, engine)?
+        (VolModelChoice::DupireLocalVol, SurfaceViewMode::LocalVol) => {
+            let iv = market
+                .vol_surface
+                .as_ref()
+                .ok_or(risk_core::DomainError::PdeFailure {
+                    reason: "missing implied volatility surface for Local Vol view",
+                })?;
+            let lv = LocalVolSurface::from_market(
+                iv.clone(),
+                market,
+                params.sticky_rule,
+                LocalVolConfig::default(),
+            )?;
+            let time = PositiveAxis::new(0.02, params.time_max.max(0.25), params.grid_steps)?;
+            evaluate_local_vol_surface(&lv, spot, time)
+        }
+        (_, SurfaceViewMode::PortfolioRisk)
+        | (VolModelChoice::Flat, SurfaceViewMode::ImpliedVol | SurfaceViewMode::LocalVol) => {
+            let fixed_vol = if params.vol_model == VolModelChoice::DupireLocalVol {
+                params.ssvi_atm_vol_pct
+            } else {
+                params.fixed_vol_pct
+            };
+            let axes = match params.axis_mode {
+                AxisMode::SpotVsVol => SurfaceAxes::SpotVsVol {
+                    spot,
+                    vol: PositiveAxis::new(
+                        params.vol_min_pct * 0.01,
+                        params.vol_max_pct * 0.01,
+                        params.grid_steps,
+                    )?,
+                    time_advance: TimeAdvance::new(params.time_advance)?,
+                },
+                AxisMode::SpotVsTime | AxisMode::StrikeVsMaturity => SurfaceAxes::SpotVsTime {
+                    spot,
+                    time_advance: NonNegativeAxis::new(0.0, params.time_max, params.grid_steps)?,
+                    vol: Volatility::new(fixed_vol * 0.01)?,
+                },
+            };
+            evaluate_surface(portfolio, market, &axes, params.metric, engine)?
+        }
     };
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;

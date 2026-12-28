@@ -23,14 +23,26 @@ use crate::{
 /// Selectable pricing backend for unified [`Portfolio`] evaluation.
 ///
 /// When [`PricingEngine::Analytic`] is requested on a portfolio containing exotic legs
-/// (Barriers / Reverse Convertibles), all dispatch functions automatically fall back to
-/// [`PdeConfig::interactive`] so callers never encounter partial evaluation failures.
+/// (Barriers / Reverse Convertibles) **or** a market equipped with a Dupire [`crate::ImpliedVolSurface`],
+/// all dispatch functions automatically fall back to [`PdeConfig::interactive`] so callers never
+/// silently drop exotics or local volatility.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PricingEngine {
-    /// Fast closed-form Black-Scholes `SoA` engine (Vanilla & Digital; escrowed dividends).
+    /// Fast closed-form Black-Scholes `SoA` engine (Vanilla & Digital; flat vol & escrowed dividends).
     Analytic,
-    /// 1D Crank-Nicolson PDE engine with Rannacher damping and exact discrete cash dividends.
+    /// 1D Crank-Nicolson PDE engine with Rannacher damping, exact cash dividends, and Dupire local vol.
     Pde(PdeConfig),
+}
+
+#[inline]
+fn analytic_soa_if_supported(
+    portfolio: &Portfolio,
+    market: &MarketData,
+) -> Option<crate::portfolio::PortfolioSoA> {
+    if market.vol_surface.is_some() {
+        return None;
+    }
+    portfolio.try_to_soa()
 }
 
 /// Evaluates all 8 [`Greeks`] for a [`Portfolio`] using `engine`.
@@ -45,7 +57,7 @@ pub fn price_portfolio_with_engine(
 ) -> Result<Greeks, DomainError> {
     match engine {
         PricingEngine::Pde(cfg) => price_portfolio_pde(portfolio, market, time_advance, cfg),
-        PricingEngine::Analytic => match portfolio.try_to_soa() {
+        PricingEngine::Analytic => match analytic_soa_if_supported(portfolio, market) {
             Some(soa) => Ok(price_portfolio(&soa, market, time_advance)),
             None => price_portfolio_pde(portfolio, market, time_advance, PdeConfig::interactive()),
         },
@@ -65,7 +77,7 @@ pub fn evaluate_surface(
 ) -> Result<RiskSurface, DomainError> {
     match engine {
         PricingEngine::Pde(cfg) => evaluate_pde_surface(portfolio, market, axes, metric, cfg),
-        PricingEngine::Analytic => match portfolio.try_to_soa() {
+        PricingEngine::Analytic => match analytic_soa_if_supported(portfolio, market) {
             Some(soa) => Ok(evaluate_analytic_surface(&soa, market, axes, metric)),
             None => evaluate_pde_surface(portfolio, market, axes, metric, PdeConfig::interactive()),
         },
@@ -83,7 +95,7 @@ pub fn zero_pv_cash_offset_with_engine(
 ) -> Result<f64, DomainError> {
     match engine {
         PricingEngine::Pde(cfg) => zero_pv_cash_offset_pde(portfolio, market, cfg),
-        PricingEngine::Analytic => match portfolio.try_to_soa() {
+        PricingEngine::Analytic => match analytic_soa_if_supported(portfolio, market) {
             Some(soa) => Ok(zero_pv_cash_offset(&soa, market)),
             None => zero_pv_cash_offset_pde(portfolio, market, PdeConfig::interactive()),
         },
@@ -101,7 +113,7 @@ pub fn solve_delta_hedge_with_engine(
 ) -> Result<HedgeSolution, DomainError> {
     match engine {
         PricingEngine::Pde(cfg) => solve_delta_hedge_pde(portfolio, market, cfg),
-        PricingEngine::Analytic => match portfolio.try_to_soa() {
+        PricingEngine::Analytic => match analytic_soa_if_supported(portfolio, market) {
             Some(soa) => Ok(solve_delta_hedge(&soa, market)),
             None => solve_delta_hedge_pde(portfolio, market, PdeConfig::interactive()),
         },
@@ -122,7 +134,7 @@ pub fn solve_delta_vega_hedge_with_engine(
         PricingEngine::Pde(cfg) => {
             solve_delta_vega_hedge_pde(portfolio, vega_instrument, market, cfg)
         }
-        PricingEngine::Analytic => match portfolio.try_to_soa() {
+        PricingEngine::Analytic => match analytic_soa_if_supported(portfolio, market) {
             Some(soa) => solve_delta_vega_hedge(&soa, vega_instrument, market),
             None => solve_delta_vega_hedge_pde(
                 portfolio,
@@ -185,5 +197,24 @@ mod tests {
         )
         .unwrap();
         assert!(g_ex.pv.abs() < 1e-8);
+
+        // Market with Dupire vol_surface must also fall back to PDE rather than ignoring the smile
+        let lv_mkt = crate::vol::reference_local_vol_market().unwrap();
+        let g_lv_analytic_req = price_portfolio_with_engine(
+            &vanilla_pf,
+            &lv_mkt,
+            TimeAdvance::ZERO,
+            PricingEngine::Analytic,
+        )
+        .unwrap();
+        let g_lv_pde = price_portfolio_with_engine(
+            &vanilla_pf,
+            &lv_mkt,
+            TimeAdvance::ZERO,
+            PricingEngine::Pde(PdeConfig::interactive()),
+        )
+        .unwrap();
+        assert!((g_lv_analytic_req.pv - g_lv_pde.pv).abs() < 1e-12);
+        assert!((g_lv_analytic_req.delta - g_lv_pde.delta).abs() < 1e-12);
     }
 }

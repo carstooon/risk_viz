@@ -42,7 +42,7 @@ pub use pde::{
 };
 pub use portfolio::{AnalyticKind, Greeks, OptionLeg, PortfolioSoA, RiskMetric};
 pub use surface::{
-    NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, evaluate_analytic_surface,
+    NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, SurfaceKind, evaluate_analytic_surface,
 };
 pub use types::{
     BarrierLevel, DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TailThreshold,

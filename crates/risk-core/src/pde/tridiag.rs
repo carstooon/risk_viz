@@ -205,42 +205,142 @@ pub fn pchip_eval(xs: &[f64], ys: &[f64], slopes: &[f64], x: f64) -> f64 {
     h00 * ys[i] + h10 * h * slopes[i] + h01 * ys[i + 1] + h11 * h * slopes[i + 1]
 }
 
-/// Computes natural (`m[0] = m[n-1] = 0`) `C^2` cubic spline second-derivative coefficients `m_out`
-/// on strictly increasing knots `xs` (`n >= 3`) using the tridiagonal Thomas solver.
+/// Precomputed `C^2` natural cubic spline factorization (`m[0] = m[n-1] = 0`) on fixed,
+/// strictly increasing knots `xs` (`n >= 3`).
 ///
-/// # Errors
-/// Returns [`DomainError::PdeFailure`] if slice lengths mismatch, `n < 3`, or the system fails.
-pub fn natural_cubic_spline_coeffs(
-    xs: &[f64],
-    ys: &[f64],
-    m_out: &mut [f64],
-    ws: &mut ThomasWorkspace,
-) -> Result<(), DomainError> {
-    let n = xs.len();
-    if n < 3 || ys.len() != n || m_out.len() != n {
-        return Err(DomainError::PdeFailure {
-            reason: "natural cubic spline requires n >= 3 and matching slice lengths",
-        });
-    }
-    let inner = n - 2;
-    let mut lower = vec![0.0; inner];
-    let mut diag = vec![0.0; inner];
-    let mut upper = vec![0.0; inner];
-    let mut rhs = vec![0.0; inner];
+/// Factoring the tridiagonal spline matrix once allows solving thousands of right-hand sides
+/// across a 2D risk surface with **zero heap allocations** and no redundant forward elimination
+/// of the matrix diagonals.
+#[derive(Debug, Clone)]
+pub struct NaturalCubicSplinePlan {
+    xs: Vec<f64>,
+    inv_h: Vec<f64>,
+    lower: Vec<f64>,
+    inv_denom: Vec<f64>,
+    c_prime: Vec<f64>,
+}
 
-    for k in 0..inner {
-        let i = k + 1;
-        let h_prev = xs[i] - xs[i - 1];
-        let h_next = xs[i + 1] - xs[i];
-        lower[k] = if k > 0 { h_prev } else { 0.0 };
-        diag[k] = 2.0 * (h_prev + h_next);
-        upper[k] = if k + 1 < inner { h_next } else { 0.0 };
-        rhs[k] = 6.0 * ((ys[i + 1] - ys[i]) / h_next - (ys[i] - ys[i - 1]) / h_prev);
+impl NaturalCubicSplinePlan {
+    /// Precomputes the tridiagonal Thomas factorization for strictly increasing knots `xs` (`n >= 3`).
+    ///
+    /// # Errors
+    /// Returns [`DomainError::PdeFailure`] if `xs.len() < 3`, knots are not strictly increasing,
+    /// or a near-zero / non-finite pivot is encountered.
+    pub fn new(xs: &[f64]) -> Result<Self, DomainError> {
+        let n = xs.len();
+        if n < 3 {
+            return Err(DomainError::PdeFailure {
+                reason: "natural cubic spline requires at least 3 knots",
+            });
+        }
+
+        let mut inv_h = Vec::with_capacity(n - 1);
+        for pair in xs.windows(2) {
+            let h = pair[1] - pair[0];
+            if !h.is_finite() || h <= 0.0 {
+                return Err(DomainError::PdeFailure {
+                    reason: "natural cubic spline knots must be finite and strictly increasing",
+                });
+            }
+            inv_h.push(1.0 / h);
+        }
+
+        let inner = n - 2;
+        let mut lower = vec![0.0; inner];
+        let mut inv_denom = vec![0.0; inner];
+        let mut c_prime = vec![0.0; inner];
+
+        for k in 0..inner {
+            let i = k + 1;
+            let h_prev = xs[i] - xs[i - 1];
+            let h_next = xs[i + 1] - xs[i];
+            let l = if k > 0 { h_prev } else { 0.0 };
+            let d = 2.0 * (h_prev + h_next);
+            let u = if k + 1 < inner { h_next } else { 0.0 };
+            lower[k] = l;
+
+            let denom = if k == 0 { d } else { d - l * c_prime[k - 1] };
+            if !denom.is_finite() || denom.abs() < MIN_PIVOT {
+                return Err(DomainError::PdeFailure {
+                    reason: "near-zero or non-finite pivot in natural cubic spline factorization",
+                });
+            }
+            let inv = 1.0 / denom;
+            inv_denom[k] = inv;
+            if k + 1 < inner {
+                c_prime[k] = u * inv;
+            }
+        }
+
+        Ok(Self {
+            xs: xs.to_vec(),
+            inv_h,
+            lower,
+            inv_denom,
+            c_prime,
+        })
     }
 
-    m_out[0] = 0.0;
-    m_out[n - 1] = 0.0;
-    solve_tridiagonal(&lower, &diag, &upper, &rhs, &mut m_out[1..n - 1], ws)
+    /// Number of knots `n >= 3`.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.xs.len()
+    }
+
+    /// Returns `false` (a valid plan always has at least 3 knots).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.xs.is_empty()
+    }
+
+    /// Solves for the second-derivative coefficients `m_out` (`len == n`) given knot values `ys`
+    /// (`len == n`) using caller-provided scratch `d_prime` (`len >= n - 2`) with zero allocations.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::PdeFailure`] if slice lengths mismatch.
+    pub fn solve_into(
+        &self,
+        ys: &[f64],
+        m_out: &mut [f64],
+        d_prime: &mut [f64],
+    ) -> Result<(), DomainError> {
+        let n = self.xs.len();
+        let inner = n - 2;
+        if ys.len() != n || m_out.len() != n || d_prime.len() < inner {
+            return Err(DomainError::PdeFailure {
+                reason: "natural cubic spline solve slice length mismatch",
+            });
+        }
+
+        // Forward substitution with precomputed pivots.
+        for k in 0..inner {
+            let i = k + 1;
+            let rhs = 6.0
+                * ((ys[i + 1] - ys[i]) * self.inv_h[i] - (ys[i] - ys[i - 1]) * self.inv_h[i - 1]);
+            let num = if k == 0 {
+                rhs
+            } else {
+                rhs - self.lower[k] * d_prime[k - 1]
+            };
+            d_prime[k] = num * self.inv_denom[k];
+        }
+
+        // Back substitution into m_out[1..n-1] with natural BCs m_out[0] = m_out[n-1] = 0.
+        m_out[0] = 0.0;
+        m_out[n - 1] = 0.0;
+        m_out[n - 2] = d_prime[inner - 1];
+        for k in (0..inner - 1).rev() {
+            m_out[k + 1] = d_prime[k] - self.c_prime[k] * m_out[k + 2];
+        }
+        Ok(())
+    }
+
+    /// Evaluates the `C^2` natural cubic spline and its exact first and second derivatives
+    /// `(val, d1, d2)` at `x` (clamped safely to `[xs[0], xs[n-1]]`).
+    #[inline]
+    pub fn eval_jet(&self, ys: &[f64], m: &[f64], x: f64) -> (f64, f64, f64) {
+        natural_cubic_spline_eval_jet(&self.xs, ys, m, x)
+    }
 }
 
 /// Evaluates a `C^2` natural cubic spline and its exact first and second derivatives `(val, d1, d2)`
@@ -364,14 +464,7 @@ mod tests {
 
     #[test]
     fn natural_cubic_spline_matches_derivatives_on_smooth_function() {
-        // f(x) = 2x^3 - 3x^2 + x - 5 has linear f''(x) = 12x - 6; on a uniform grid, interior
-        // points with natural BCs match a quadratic/linear function exactly when f''(edges)=0.
         let xs: Vec<f64> = (0..=10).map(|i| 70.0 + 6.0 * f64::from(i)).collect();
-        let f = |x: f64| {
-            let u = (x - 100.0) / 30.0;
-            u * (1.0 - u * u) * 0.5 + 3.0 // f''(-1) = 3, f''(1) = -3 -> check sine instead
-        };
-        let _ = f;
         let ys: Vec<f64> = xs
             .iter()
             .map(|&x| {
@@ -379,14 +472,15 @@ mod tests {
                 (std::f64::consts::PI * u).sin()
             })
             .collect();
+        let plan = NaturalCubicSplinePlan::new(&xs).unwrap();
         let mut m = vec![0.0; xs.len()];
-        let mut ws = ThomasWorkspace::new();
-        natural_cubic_spline_coeffs(&xs, &ys, &mut m, &mut ws).unwrap();
+        let mut d_prime = vec![0.0; xs.len() - 2];
+        plan.solve_into(&ys, &mut m, &mut d_prime).unwrap();
 
         let w = std::f64::consts::PI / 60.0;
         for x in [78.0, 89.5, 100.0, 111.2, 122.0] {
             let u = x - 70.0;
-            let (v, d1, d2) = natural_cubic_spline_eval_jet(&xs, &ys, &m, x);
+            let (v, d1, d2) = plan.eval_jet(&ys, &m, x);
             assert!((v - (w * u).sin()).abs() < 1e-4, "val mismatch at {x}");
             assert!(
                 (d1 - w * (w * u).cos()).abs() < 1e-4,

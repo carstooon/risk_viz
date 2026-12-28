@@ -1,17 +1,23 @@
 //! Dupire Local Volatility extraction under Buehler (2006) pure-spot discrete dividends
 //! and explicit Sticky-Strike / Sticky-Delta / Sticky-Local-Vol dynamics.
+//!
+//! # Dividend Modeling Assumption
+//! Buehler's pure-spot decomposition `S_t = X_t + D_pv(t)` assumes pure cash dividends
+//! (matching [`crate::DividendPolicy::FlooredCash`]), where spot local volatility vanishes
+//! for `S <= D_pv(t)`. When paired with [`crate::DividendPolicy::ProportionalTail`] in the
+//! PDE solver, the left tail `S < threshold * D_i` uses proportional dividend scaling while
+//! Dupire local vol continues to use pure-spot coordinates `X_t = S_t - D_pv(t)`.
 
 use crate::{
     DomainError,
-    instrument::OptionType,
     market::{DividendSchedule, MarketData, YieldCurve},
-    types::{Spot, TimeToMaturity},
-    vol::implied::{
-        ImpliedVolSurface, black76_implied_vol, black76_price, eval_ssvi_jet_from_slice,
+    surface::PositiveAxis,
+    types::{Spot, Strike, TimeToMaturity, Volatility},
+    vol::{
+        black76::{black76_implied_vol_raw, black76_price_raw, otm_option_type},
+        implied::{ImpliedVolSurface, THETA_FLOOR, eval_ssvi_jet_from_slice},
     },
 };
-
-const THETA_FLOOR: f64 = 1e-12;
 
 /// Volatility surface dynamics convention as the underlying spot moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -210,7 +216,7 @@ impl LocalVolDiagnostics {
 /// Computing this once per PDE time step removes all yield-curve lookups, dividend summations,
 /// and `powf` calls from the inner spatial loop.
 #[derive(Debug, Clone, Copy)]
-pub struct LocalVolTimeSlice {
+pub(crate) struct LocalVolTimeSlice {
     d_pv: f64,
     inv_f_x: f64,
     inv_f_x_ref: f64,
@@ -227,61 +233,34 @@ pub struct LocalVolTimeSlice {
 impl LocalVolTimeSlice {
     /// Evaluates spot Dupire local volatility `sigma_loc(S, t)` on the PDE hot path.
     #[inline]
-    pub fn local_vol_at_spot(&self, s: f64) -> f64 {
-        let x = s - self.d_pv;
-        if x <= 0.0 || s <= 0.0 {
-            return 0.0;
-        }
-        let pure_vol = if self.eta == 0.0 {
-            self.theta_prime.max(0.0).sqrt()
-        } else {
-            let y_dupire = (x * self.inv_f_x)
-                .ln()
-                .clamp(-self.config.y_clamp, self.config.y_clamp);
-            let y_ssvi = match self.sticky_rule {
-                VolStickyRule::StickyStrike => (x * self.inv_f_x_ref)
-                    .ln()
-                    .clamp(-self.config.y_clamp, self.config.y_clamp),
-                VolStickyRule::StickyLocalVol | VolStickyRule::StickyDelta => y_dupire,
-            };
-            let jet = eval_ssvi_jet_from_slice(
-                y_ssvi,
-                self.theta,
-                self.theta_prime,
-                self.phi,
-                self.rho,
-                self.lambda,
-            );
-            let g = ImpliedVolSurface::butterfly_denom(y_dupire, jet);
-            let g_eff = g.max(self.config.denom_floor);
-            let num = jet.dw_dt.max(0.0);
-            (num / g_eff).sqrt()
-        };
-
-        let clamped = pure_vol.clamp(self.config.min_local_vol, self.config.max_local_vol);
-        if self.d_pv == 0.0 {
-            clamped
-        } else {
-            clamped * (x / s)
-        }
+    pub(crate) fn local_vol_at_spot(&self, s: f64) -> f64 {
+        self.eval_local_vol_inner(s, None)
     }
 
     /// Evaluates spot Dupire local volatility while updating diagnostic counters.
-    pub fn local_vol_at_spot_with_diag(&self, s: f64, diag: &mut LocalVolDiagnostics) -> f64 {
+    #[inline]
+    pub(crate) fn local_vol_at_spot_with_diag(
+        &self,
+        s: f64,
+        diag: &mut LocalVolDiagnostics,
+    ) -> f64 {
+        self.eval_local_vol_inner(s, Some(diag))
+    }
+
+    #[inline]
+    fn eval_local_vol_inner(&self, s: f64, mut diag: Option<&mut LocalVolDiagnostics>) -> f64 {
         let x = s - self.d_pv;
         if x <= 0.0 || s <= 0.0 {
             return 0.0;
         }
         let pure_vol = if self.eta == 0.0 {
             let num = self.theta_prime;
-            if num < diag.min_calendar_dw_dt {
-                diag.min_calendar_dw_dt = num;
-            }
-            if 1.0 < diag.min_butterfly_denom {
-                diag.min_butterfly_denom = 1.0;
-            }
-            if num < 0.0 {
-                diag.calendar_clamps += 1;
+            if let Some(d) = diag.as_deref_mut() {
+                d.min_calendar_dw_dt = d.min_calendar_dw_dt.min(num);
+                d.min_butterfly_denom = d.min_butterfly_denom.min(1.0);
+                if num < 0.0 {
+                    d.calendar_clamps += 1;
+                }
             }
             num.max(0.0).sqrt()
         } else {
@@ -303,26 +282,28 @@ impl LocalVolTimeSlice {
                 self.lambda,
             );
             let g = ImpliedVolSurface::butterfly_denom(y_dupire, jet);
-            if jet.dw_dt < diag.min_calendar_dw_dt {
-                diag.min_calendar_dw_dt = jet.dw_dt;
-            }
-            if g < diag.min_butterfly_denom {
-                diag.min_butterfly_denom = g;
-            }
-            if g < self.config.denom_floor {
-                diag.denom_regularizations += 1;
-            }
-            if jet.dw_dt < 0.0 {
-                diag.calendar_clamps += 1;
+            if let Some(d) = diag.as_deref_mut() {
+                d.min_calendar_dw_dt = d.min_calendar_dw_dt.min(jet.dw_dt);
+                d.min_butterfly_denom = d.min_butterfly_denom.min(g);
+                if g < self.config.denom_floor {
+                    d.denom_regularizations += 1;
+                }
+                if jet.dw_dt < 0.0 {
+                    d.calendar_clamps += 1;
+                }
             }
             (jet.dw_dt.max(0.0) / g.max(self.config.denom_floor)).sqrt()
         };
 
         let clamped = if pure_vol < self.config.min_local_vol {
-            diag.floor_clamps += 1;
+            if let Some(d) = diag.as_deref_mut() {
+                d.floor_clamps += 1;
+            }
             self.config.min_local_vol
         } else if pure_vol > self.config.max_local_vol {
-            diag.cap_clamps += 1;
+            if let Some(d) = diag.as_deref_mut() {
+                d.cap_clamps += 1;
+            }
             self.config.max_local_vol
         } else {
             pure_vol
@@ -333,11 +314,9 @@ impl LocalVolTimeSlice {
         } else {
             clamped * (x / s)
         };
-        if spot_lv < diag.min_local_vol {
-            diag.min_local_vol = spot_lv;
-        }
-        if spot_lv > diag.max_local_vol {
-            diag.max_local_vol = spot_lv;
+        if let Some(d) = diag {
+            d.min_local_vol = d.min_local_vol.min(spot_lv);
+            d.max_local_vol = d.max_local_vol.max(spot_lv);
         }
         spot_lv
     }
@@ -362,76 +341,42 @@ pub struct LocalVolSurface {
 }
 
 impl LocalVolSurface {
-    /// Creates a validated [`LocalVolSurface`].
+    /// Constructs a validated [`LocalVolSurface`] anchored at `market.spot`.
     ///
     /// # Errors
-    /// Returns [`DomainError::NotPositive`] if `ref_spot` or `scenario_spot` does not strictly
-    /// exceed total discounted discrete dividends `D_pv(0)`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        iv_surface: ImpliedVolSurface,
-        ref_spot: Spot,
-        scenario_spot: Spot,
-        sticky_rule: VolStickyRule,
-        discount_curve: YieldCurve,
-        borrow_curve: YieldCurve,
-        dividends: DividendSchedule,
-        config: LocalVolConfig,
-    ) -> Result<Self, DomainError> {
-        let mut div_growths = Vec::with_capacity(dividends.as_slice().len());
-        let mut d_pv_0 = 0.0;
-        for d in dividends.as_slice() {
-            let t = d.ex_time();
-            let g = (discount_curve.integral_raw(t) - borrow_curve.integral_raw(t)).exp();
-            div_growths.push(g);
-            d_pv_0 += d.amount() / g;
-        }
-        if ref_spot.value() <= d_pv_0 {
-            return Err(DomainError::NotPositive {
-                name: "pure_ref_spot",
-                value: ref_spot.value() - d_pv_0,
-            });
-        }
-        if scenario_spot.value() <= d_pv_0 {
-            return Err(DomainError::NotPositive {
-                name: "pure_scenario_spot",
-                value: scenario_spot.value() - d_pv_0,
-            });
-        }
-        Ok(Self {
-            iv_surface,
-            ref_spot,
-            scenario_spot,
-            sticky_rule,
-            discount_curve,
-            borrow_curve,
-            dividends,
-            d_pv_0,
-            div_growths,
-            config,
-        })
-    }
-
-    /// Constructs a [`LocalVolSurface`] anchored at `market.spot`.
-    ///
-    /// # Errors
-    /// Returns [`DomainError`] if `market.spot <= D_pv(0)`.
+    /// Returns [`DomainError::NotPositive`] if `market.spot` does not strictly exceed total
+    /// discounted discrete dividends `D_pv(0)`.
     pub fn from_market(
         iv_surface: ImpliedVolSurface,
         market: &MarketData,
         sticky_rule: VolStickyRule,
         config: LocalVolConfig,
     ) -> Result<Self, DomainError> {
-        Self::new(
+        let mut div_growths = Vec::with_capacity(market.dividends.as_slice().len());
+        let mut d_pv_0 = 0.0;
+        for d in market.dividends.as_slice() {
+            let g = market.pure_growth(d.ex_time());
+            div_growths.push(g);
+            d_pv_0 += d.amount() / g;
+        }
+        if market.spot.value() <= d_pv_0 {
+            return Err(DomainError::NotPositive {
+                name: "pure_spot",
+                value: market.spot.value() - d_pv_0,
+            });
+        }
+        Ok(Self {
             iv_surface,
-            market.spot,
-            market.spot,
+            ref_spot: market.spot,
+            scenario_spot: market.spot,
             sticky_rule,
-            market.discount_curve.clone(),
-            market.borrow_curve.clone(),
-            market.dividends.clone(),
+            discount_curve: market.discount_curve.clone(),
+            borrow_curve: market.borrow_curve.clone(),
+            dividends: market.dividends.clone(),
+            d_pv_0,
+            div_growths,
             config,
-        )
+        })
     }
 
     /// Re-anchors the local-volatility surface to a new `scenario_spot` according to
@@ -471,6 +416,17 @@ impl LocalVolSurface {
         out
     }
 
+    /// Returns a copy whose ATM curve is shifted in parallel so its short-end vol matches `target_vol`,
+    /// floored at `min_vol`.
+    #[inline]
+    pub(crate) fn shift_parallel_to_vol(&self, target_vol: f64, min_vol: f64) -> Self {
+        let delta = target_vol - self.iv_surface.base_atm_vol_raw();
+        let iv_shifted = self
+            .iv_surface
+            .with_parallel_vol_shift_floored(delta, min_vol);
+        self.with_iv_surface(iv_shifted)
+    }
+
     #[inline]
     pub const fn iv_surface(&self) -> &ImpliedVolSurface {
         &self.iv_surface
@@ -498,13 +454,13 @@ impl LocalVolSurface {
 
     /// Precomputed total discounted discrete dividends `D_pv(0) = sum_{all t_i} D_i / G(t_i)`.
     #[inline]
-    pub const fn d_pv_0(&self) -> f64 {
+    pub(crate) const fn d_pv_0(&self) -> f64 {
         self.d_pv_0
     }
 
     /// Cumulative deterministic growth factor `G(t) = exp(integral_0^t (r(u) - q(u)) du)`.
     #[inline]
-    pub fn pure_growth(&self, t: f64) -> f64 {
+    pub(crate) fn pure_growth(&self, t: f64) -> f64 {
         if t <= 0.0 {
             return 1.0;
         }
@@ -514,7 +470,7 @@ impl LocalVolSurface {
     /// Present value at time `t` of all remaining discrete cash dividends `t_i > t`:
     /// `D_pv(t) = G(t) * sum_{t_i > t} D_i / G(t_i)`.
     #[inline]
-    pub fn pure_div_pv(&self, t: f64) -> f64 {
+    pub(crate) fn pure_div_pv(&self, t: f64) -> f64 {
         let divs = self.dividends.as_slice();
         if divs.is_empty() {
             return 0.0;
@@ -531,7 +487,7 @@ impl LocalVolSurface {
 
     /// Precomputes a [`LocalVolTimeSlice`] at calendar time `t >= 0` for fast PDE step assembly.
     #[inline]
-    pub fn time_slice(&self, t: f64) -> LocalVolTimeSlice {
+    pub(crate) fn time_slice(&self, t: f64) -> LocalVolTimeSlice {
         let t_eff = t.max(self.config.min_time);
         let g_t = self.pure_growth(t_eff);
         let d_pv = self.pure_div_pv(t_eff);
@@ -540,13 +496,9 @@ impl LocalVolSurface {
 
         let atm = self.iv_surface.atm_curve();
         let params = self.iv_surface.params();
-        let theta = atm.total_variance(t_eff).max(THETA_FLOOR);
-        let theta_prime = atm.forward_variance(t_eff);
-        let phi = if params.eta() == 0.0 {
-            0.0
-        } else {
-            params.eta() * theta.powf(-params.gamma()) * (1.0 + theta).powf(params.gamma() - 1.0)
-        };
+        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
+        let theta_prime = atm.forward_variance_raw(t_eff);
+        let phi = params.phi(theta);
         let lambda = (1.0 - params.gamma()) / (1.0 + theta);
 
         LocalVolTimeSlice {
@@ -566,24 +518,26 @@ impl LocalVolSurface {
 
     /// Evaluates spot Dupire local volatility `sigma_loc(spot, t)`.
     #[inline]
-    pub fn local_vol(&self, spot: f64, t: f64) -> f64 {
-        self.time_slice(t).local_vol_at_spot(spot)
+    pub fn local_vol(&self, spot: Spot, t: TimeToMaturity) -> f64 {
+        self.time_slice(t.years()).local_vol_at_spot(spot.value())
     }
 
     /// Market-consistent Black-76 implied volatility for a European option `(strike, maturity)`
     /// implied by this surface (converting from Buehler pure-spot coordinates when dividends exist).
     ///
     /// # Errors
-    /// Returns [`DomainError::ImpliedVolFailure`] if `strike <= D_pv(T)` or inversion fails.
+    /// Returns [`DomainError::ImpliedVolFailure`] if `maturity == 0`, `strike <= D_pv(T)`, or
+    /// inversion fails.
     pub fn market_implied_vol(
         &self,
-        strike: f64,
+        strike: Strike,
         maturity: TimeToMaturity,
-    ) -> Result<f64, DomainError> {
+    ) -> Result<Volatility, DomainError> {
+        let k = strike.value();
         let t = maturity.years();
-        if t <= 0.0 || strike <= 0.0 {
+        if t <= 0.0 {
             return Err(DomainError::ImpliedVolFailure {
-                reason: "strike and maturity must be strictly positive",
+                reason: "maturity must be strictly positive",
             });
         }
         let g_t = self.pure_growth(t);
@@ -593,12 +547,12 @@ impl LocalVolSurface {
         };
         let f_x = (spot_for_iv - self.d_pv_0) * g_t;
         if self.dividends.is_empty() {
-            let y = (strike / f_x).ln();
-            return Ok(self.iv_surface.implied_vol_at_moneyness(y, maturity));
+            let y = (k / f_x).ln();
+            return Volatility::new(self.iv_surface.implied_vol_at_moneyness(y, maturity));
         }
 
         let d_pv_t = self.pure_div_pv(t);
-        let k_pure = strike - d_pv_t;
+        let k_pure = k - d_pv_t;
         if k_pure <= 0.0 {
             return Err(DomainError::ImpliedVolFailure {
                 reason: "strike must exceed future dividend PV for market IV conversion",
@@ -608,30 +562,27 @@ impl LocalVolSurface {
         let iv_pure = self.iv_surface.implied_vol_at_moneyness(y_pure, maturity);
         let df = self.discount_curve.discount_factor(maturity).value();
         let f_mkt = f_x + d_pv_t;
-        let call_px = black76_price(OptionType::Call, f_x, k_pure, t, df, iv_pure);
-        Ok(black76_implied_vol(OptionType::Call, f_mkt, strike, t, df, call_px)?.value())
+        // Invert via OTM option (Put for K < F, Call for K >= F) for best numerical conditioning.
+        let ot = otm_option_type(f_mkt, k);
+        let px = black76_price_raw(ot, f_x, k_pure, t, df, iv_pure);
+        black76_implied_vol_raw(ot, f_mkt, k, t, df, px)
     }
 
-    /// Scans a `(spot, t)` grid to collect transparent local-vol regularization diagnostics.
+    /// Scans a validated `(spot, time)` grid to collect transparent local-vol regularization
+    /// diagnostics.
     pub fn diagnose(
         &self,
-        s_range: (f64, f64),
-        t_range: (f64, f64),
-        n_s: usize,
-        n_t: usize,
+        spot_axis: PositiveAxis,
+        time_axis: PositiveAxis,
     ) -> LocalVolDiagnostics {
-        let ns = n_s.max(2);
-        let nt = n_t.max(2);
+        let ns = spot_axis.steps();
+        let nt = time_axis.steps();
         let mut diag = LocalVolDiagnostics::empty();
 
         for it in 0..nt {
-            let ft = (it as f64) / ((nt - 1) as f64);
-            let t = t_range.0 + ft * (t_range.1 - t_range.0);
-            let slice = self.time_slice(t);
+            let slice = self.time_slice(time_axis.value_at(it));
             for ix in 0..ns {
-                let fx = (ix as f64) / ((ns - 1) as f64);
-                let s = s_range.0 + fx * (s_range.1 - s_range.0);
-                let _ = slice.local_vol_at_spot_with_diag(s, &mut diag);
+                let _ = slice.local_vol_at_spot_with_diag(spot_axis.value_at(ix), &mut diag);
             }
         }
         if !diag.min_local_vol.is_finite() {
@@ -645,8 +596,8 @@ impl LocalVolSurface {
 
     /// Conservative representative volatility used for PDE spatial domain sizing.
     #[inline]
-    pub fn representative_vol(&self) -> f64 {
+    pub(crate) fn representative_vol(&self) -> f64 {
         let mult = (1.0 + 0.45 * self.iv_surface.params().eta()).clamp(1.0, 2.0);
-        self.iv_surface.base_atm_vol() * mult
+        self.iv_surface.base_atm_vol_raw() * mult
     }
 }

@@ -255,10 +255,11 @@ pub(crate) enum VolSweepTarget<'a> {
         pv_grid: &'a mut [f64],
         delta_grid: &'a mut [f64],
     },
-    /// Accumulate a single base metric (`Pv`, `Delta`, `Gamma`, `Charm`, `Theta`) across all vol rows.
-    SingleMetric {
-        metric: RiskMetric,
-        out_grid: &'a mut [f64],
+    /// Accumulate one or more base metrics (`Pv`, `Delta`, `Gamma`, `Charm`, `Theta`) across all
+    /// vol rows in a single PDE sweep.
+    BaseMetrics {
+        metrics: &'a [RiskMetric],
+        out_grids: &'a mut [Vec<f64>],
     },
 }
 
@@ -298,7 +299,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
     let max_ref_vol = match spec.base_market.vol {
         PdeVol::Flat(_) => max_vol,
         PdeVol::Local { surface, .. } => {
-            let base = surface.iv_surface().base_atm_vol();
+            let base = surface.iv_surface().base_atm_vol_raw();
             let shift = (max_vol - base).max(0.0);
             surface.representative_vol() + shift
         }
@@ -356,23 +357,25 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
                 target,
             )?;
             // Deterministic bond + coupons have zero vol sensitivity (no effect on PvAndDelta
-            // vol differences), but contribute to PV and Theta in SingleMetric sweeps.
-            if let VolSweepTarget::SingleMetric { metric, out_grid } = target {
+            // vol differences), but contribute to PV and Theta in BaseMetrics sweeps.
+            if let VolSweepTarget::BaseMetrics { metrics, out_grids } = target {
                 let (bond_pv, bond_theta) =
                     rc.bond_pv_theta_at(spec.base_market.discount_curve, 0.0);
-                let add = match *metric {
-                    RiskMetric::Pv => qty * bond_pv,
-                    RiskMetric::Theta => qty * bond_theta,
-                    RiskMetric::Delta
-                    | RiskMetric::Gamma
-                    | RiskMetric::Vega
-                    | RiskMetric::Vanna
-                    | RiskMetric::Volga
-                    | RiskMetric::Charm => 0.0,
-                };
-                if add != 0.0 {
-                    for cell in out_grid.iter_mut() {
-                        *cell += add;
+                for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
+                    let add = match metric {
+                        RiskMetric::Pv => qty * bond_pv,
+                        RiskMetric::Theta => qty * bond_theta,
+                        RiskMetric::Delta
+                        | RiskMetric::Gamma
+                        | RiskMetric::Vega
+                        | RiskMetric::Vanna
+                        | RiskMetric::Volga
+                        | RiskMetric::Charm => 0.0,
+                    };
+                    if add != 0.0 {
+                        for cell in out_grid.iter_mut() {
+                            *cell += add;
+                        }
                     }
                 }
             }
@@ -405,13 +408,7 @@ fn sweep_single_problem_frozen(
         for (row_idx, &sigma) in sweep.spec.vols.iter().enumerate() {
             let shifted_lv = match sweep.spec.base_market.vol {
                 PdeVol::Flat(_) => None,
-                PdeVol::Local { surface, .. } => {
-                    let delta = sigma - surface.iv_surface().base_atm_vol();
-                    let iv_shifted = surface
-                        .iv_surface()
-                        .with_parallel_vol_shift_floored(delta, 1e-3);
-                    Some(surface.with_iv_surface(iv_shifted))
-                }
+                PdeVol::Local { surface, .. } => Some(surface.shift_parallel_to_vol(sigma, 1e-3)),
             };
             let pde_vol = match shifted_lv.as_ref() {
                 None => PdeVol::Flat(sigma),
@@ -444,17 +441,19 @@ fn sweep_single_problem_frozen(
                         delta_grid[row + ix] += scale * buf.delta[ix];
                     }
                 }
-                VolSweepTarget::SingleMetric { metric, out_grid } => {
-                    for ix in 0..nx {
-                        let v = match *metric {
-                            RiskMetric::Pv => buf.pv[ix],
-                            RiskMetric::Delta => buf.delta[ix],
-                            RiskMetric::Gamma => buf.gamma[ix],
-                            RiskMetric::Charm => buf.charm[ix],
-                            RiskMetric::Theta => buf.theta[ix],
-                            RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
-                        };
-                        out_grid[row + ix] += scale * v;
+                VolSweepTarget::BaseMetrics { metrics, out_grids } => {
+                    for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
+                        for ix in 0..nx {
+                            let v = match metric {
+                                RiskMetric::Pv => buf.pv[ix],
+                                RiskMetric::Delta => buf.delta[ix],
+                                RiskMetric::Gamma => buf.gamma[ix],
+                                RiskMetric::Charm => buf.charm[ix],
+                                RiskMetric::Theta => buf.theta[ix],
+                                RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => 0.0,
+                            };
+                            out_grid[row + ix] += scale * v;
+                        }
                     }
                 }
             }

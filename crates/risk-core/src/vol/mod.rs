@@ -1,6 +1,9 @@
-//! Implied volatility surfaces (SSVI), Dupire local volatility extraction with
-//! pure-spot discrete dividends, and 3D inspection surface evaluators for Milestone 4 (M4).
+//! Implied volatility surfaces (SSVI), Black-76 inversion, quote calibration, Dupire local
+//! volatility extraction with pure-spot discrete dividends, and 3D inspection surface evaluators
+//! for Milestone 4 (M4).
 
+pub mod black76;
+pub mod calibration;
 pub mod implied;
 pub mod local_vol;
 #[cfg(test)]
@@ -12,18 +15,16 @@ use crate::{
     DomainError,
     analytic::reference_market,
     market::MarketData,
-    portfolio::RiskMetric,
-    surface::{PositiveAxis, RiskSurface, build_custom_surface},
-    types::TimeToMaturity,
+    surface::{PositiveAxis, RiskSurface, SurfaceKind, build_custom_surface},
+    types::{Strike, TimeToMaturity},
 };
 
+pub use black76::{black76_implied_vol, black76_price};
+pub use calibration::{CalibrationReport, VolQuote};
 pub use implied::{
-    AtmVarianceCurve, CalibrationReport, ImpliedVolSurface, SsviParams, SurfaceArbitrageReport,
-    TotalVarianceJet, VolQuote, black76_implied_vol, black76_price,
+    AtmVarianceCurve, ImpliedVolSurface, SsviParams, SurfaceArbitrageReport, TotalVarianceJet,
 };
-pub use local_vol::{
-    LocalVolConfig, LocalVolDiagnostics, LocalVolSurface, LocalVolTimeSlice, VolStickyRule,
-};
+pub use local_vol::{LocalVolConfig, LocalVolDiagnostics, LocalVolSurface, VolStickyRule};
 
 /// Returns the canonical M4 reference market equipped with a stylized negative-skew equity SSVI
 /// smile anchored at 20% ATM volatility alongside term-structured rates and discrete dividends.
@@ -61,21 +62,25 @@ pub fn evaluate_implied_vol_surface(
     let mut values = vec![0.0_f32; nx * ny];
     values.par_chunks_mut(nx).enumerate().for_each(|(iy, row)| {
         let t_raw = maturities[iy];
-        let ttm = TimeToMaturity::new(t_raw).unwrap_or(TimeToMaturity::ZERO);
+        let ttm = TimeToMaturity::from_validated_raw(t_raw);
         let g_t = lv.pure_growth(t_raw);
         let f_x = (market.spot.value() - lv.d_pv_0()) * g_t;
         for (ix, cell) in row.iter_mut().enumerate() {
-            let k = strikes[ix];
-            let iv = lv.market_implied_vol(k, ttm).unwrap_or_else(|_| {
-                let y = (k / f_x.max(1e-12)).ln();
-                iv_surface.implied_vol_at_moneyness(y, ttm)
-            });
+            let k_raw = strikes[ix];
+            let k = Strike::from_validated_raw(k_raw);
+            let iv = lv.market_implied_vol(k, ttm).map_or_else(
+                |_| {
+                    let y = (k_raw / f_x.max(1e-12)).ln();
+                    iv_surface.implied_vol_at_moneyness(y, ttm)
+                },
+                crate::types::Volatility::value,
+            );
             *cell = (iv * 100.0) as f32;
         }
     });
 
     Ok(build_custom_surface(
-        RiskMetric::Vega,
+        SurfaceKind::ImpliedVol,
         "Strike",
         "Maturity (yr)",
         "Implied Vol (%)",
@@ -106,7 +111,7 @@ pub fn evaluate_local_vol_surface(
     });
 
     build_custom_surface(
-        RiskMetric::Vega,
+        SurfaceKind::LocalVol,
         "Spot",
         "Time (yr)",
         "Local Vol (%)",

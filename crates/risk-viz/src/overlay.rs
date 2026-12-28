@@ -5,7 +5,8 @@ use glam::Vec3;
 use risk_core::{MarketData, RiskSurface};
 
 use crate::camera::OrbitCamera;
-use crate::colormap::{diverging_rgb, to_color32};
+use crate::colormap::{diverging_rgb, sequential_rgb, to_color32};
+use crate::mesh::DisplayScale;
 
 /// Interactive axis layout mode shared between UI controls and 3D overlays.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,30 +24,35 @@ pub struct OverlayContext<'a> {
     pub surface: &'a RiskSurface,
     pub axis_mode: AxisMode,
     pub height_scale: f32,
-    pub scale_abs: f32,
+    pub display_scale: DisplayScale,
 }
 
-/// Renders the zero-centered diverging colorbar in the bottom HUD.
-pub fn draw_colorbar(ui: &mut egui::Ui, size: Vec2) {
+/// Renders the active colorbar (diverging with zero tick, or sequential) in the bottom HUD.
+pub fn draw_colorbar(ui: &mut egui::Ui, size: Vec2, display_scale: DisplayScale) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let painter = ui.painter();
     let segments = 32;
     let seg_w = rect.width() / segments as f32;
     for i in 0..segments {
-        let t = -1.0 + 2.0 * (i as f32 + 0.5) / segments as f32;
+        let u = (i as f32 + 0.5) / segments as f32;
+        let rgb = match display_scale {
+            DisplayScale::Diverging { .. } => diverging_rgb(-1.0 + 2.0 * u),
+            DisplayScale::Sequential { .. } => sequential_rgb(u),
+        };
         let x0 = rect.left() + i as f32 * seg_w;
         let seg_rect = Rect::from_min_max(
             egui::pos2(x0, rect.top()),
             egui::pos2(x0 + seg_w + 0.5, rect.bottom()),
         );
-        painter.rect_filled(seg_rect, CornerRadius::ZERO, to_color32(diverging_rgb(t)));
+        painter.rect_filled(seg_rect, CornerRadius::ZERO, to_color32(rgb));
     }
-    // Center tick at 0
-    let cx = rect.center().x;
-    painter.line_segment(
-        [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
-        Stroke::new(1.5, Color32::from_rgb(18, 22, 30)),
-    );
+    if matches!(display_scale, DisplayScale::Diverging { .. }) {
+        let cx = rect.center().x;
+        painter.line_segment(
+            [egui::pos2(cx, rect.top()), egui::pos2(cx, rect.bottom())],
+            Stroke::new(1.5, Color32::from_rgb(18, 22, 30)),
+        );
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::ZERO,
@@ -56,7 +62,12 @@ pub fn draw_colorbar(ui: &mut egui::Ui, size: Vec2) {
 }
 
 /// Renders corner legends (axis ranges and camera controls) over the 3D viewport.
-pub fn draw_viewport_overlay(ui: &egui::Ui, rect: Rect, surface: &RiskSurface, scale_abs: f32) {
+pub fn draw_viewport_overlay(
+    ui: &egui::Ui,
+    rect: Rect,
+    surface: &RiskSurface,
+    display_scale: DisplayScale,
+) {
     let painter = ui.painter();
     let x_min = surface.x_axis.first().copied().unwrap_or(0.0);
     let x_max = surface.x_axis.last().copied().unwrap_or(0.0);
@@ -80,10 +91,18 @@ pub fn draw_viewport_overlay(ui: &egui::Ui, rect: Rect, surface: &RiskSurface, s
         font.clone(),
         Color32::from_rgb(88, 214, 202),
     );
+    let y_range_label = match display_scale {
+        DisplayScale::Diverging { scale_abs } => {
+            format!("Y: {} [±{scale_abs:.3}]", surface.z_label)
+        }
+        DisplayScale::Sequential { min, max } => {
+            format!("Y: {} [{min:.1}% .. {max:.1}%]", surface.z_label)
+        }
+    };
     painter.text(
         egui::pos2(rect.left() + pad, rect.top() + pad + 32.0),
         egui::Align2::LEFT_TOP,
-        format!("Y: {} [±{scale_abs:.3}]", surface.z_label),
+        y_range_label,
         font,
         Color32::from_rgb(242, 210, 96),
     );
@@ -207,11 +226,19 @@ fn draw_y_axis_labels(
     bg: Color32,
 ) {
     let h = ctx.height_scale.max(0.1);
-    for (y_world, label, is_zero) in [
-        (-h, format!("-{:.2}", ctx.scale_abs), false),
-        (0.0, "0".to_owned(), true),
-        (h, format!("+{:.2}", ctx.scale_abs), false),
-    ] {
+    let ticks = match ctx.display_scale {
+        DisplayScale::Diverging { scale_abs } => [
+            (-h, format!("-{scale_abs:.2}"), false),
+            (0.0, "0".to_owned(), true),
+            (h, format!("+{scale_abs:.2}"), false),
+        ],
+        DisplayScale::Sequential { min, max } => [
+            (-h, format!("{min:.1}%"), false),
+            (0.0, format!("{:.1}%", f32::midpoint(min, max)), false),
+            (h, format!("{max:.1}%"), false),
+        ],
+    };
+    for (y_world, label, is_zero) in ticks {
         let world = Vec3::new(-1.14, y_world, -1.14);
         if let Some(p) = ctx.camera.project_to_screen(world, ctx.rect) {
             let (fg, pill_bg, border) = if is_zero {
@@ -248,8 +275,8 @@ fn draw_y_axis_labels(
 
 /// Projects a clear marker onto the 3D surface at the portfolio's reference starting point
 /// `(S0, Vol0)` or `(S0, t=0)` whenever it lies inside the current grid.
-pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, base_market: &MarketData) {
-    if ctx.axis_mode == AxisMode::StrikeVsMaturity || ctx.surface.z_label.contains("Vol (%)") {
+pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, market: &MarketData) {
+    if ctx.axis_mode == AxisMode::StrikeVsMaturity || ctx.surface.kind.is_volatility_surface() {
         return;
     }
     let x_min = ctx.surface.x_axis.first().copied().unwrap_or(0.0);
@@ -257,10 +284,10 @@ pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, base_mar
     let z_min = ctx.surface.y_axis.first().copied().unwrap_or(0.0);
     let z_max = ctx.surface.y_axis.last().copied().unwrap_or(1.0);
 
-    let ref_x = base_market.spot.value() as f32;
+    let ref_x = market.spot.value() as f32;
     let (ref_z, tag) = match ctx.axis_mode {
         AxisMode::SpotVsVol => {
-            let v = base_market.flat_vol.value() as f32;
+            let v = market.flat_vol.value() as f32;
             (v, format!("Start ({ref_x:.0}, {:.0}%)", v * 100.0))
         }
         AxisMode::SpotVsTime => (0.0_f32, format!("Start ({ref_x:.0}, t=0)")),
@@ -274,13 +301,15 @@ pub fn draw_start_point_marker(ui: &egui::Ui, ctx: &OverlayContext<'_>, base_mar
     let fx = ((ref_x - x_min) / (x_max - x_min).max(1e-6)).clamp(0.0, 1.0);
     let fz = ((ref_z - z_min) / (z_max - z_min).max(1e-6)).clamp(0.0, 1.0);
     let raw_val = sample_surface(ctx.surface, fx, fz);
-    let signed_norm = (raw_val / ctx.scale_abs.max(1e-12)).clamp(-1.0, 1.0);
+    let y_norm = match ctx.display_scale {
+        DisplayScale::Diverging { scale_abs } => (raw_val / scale_abs.max(1e-12)).clamp(-1.0, 1.0),
+        DisplayScale::Sequential { min, max } => {
+            let t = ((raw_val - min) / (max - min).max(1e-6)).clamp(0.0, 1.0);
+            -1.0 + 2.0 * t
+        }
+    };
 
-    let world = Vec3::new(
-        -1.0 + 2.0 * fx,
-        signed_norm * ctx.height_scale,
-        -1.0 + 2.0 * fz,
-    );
+    let world = Vec3::new(-1.0 + 2.0 * fx, y_norm * ctx.height_scale, -1.0 + 2.0 * fz);
 
     if let Some(p) = ctx.camera.project_to_screen(world, ctx.rect) {
         let painter = ui.painter().with_clip_rect(ctx.rect);

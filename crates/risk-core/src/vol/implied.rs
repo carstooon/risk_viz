@@ -1,190 +1,17 @@
-//! Arbitrage-free Gatheral & Jacquier (2014) SSVI implied volatility surface,
-//! Black-76 pricing/inversion, and market-quote calibration.
+//! Arbitrage-free Gatheral & Jacquier (2014) SSVI implied volatility surface and
+//! piecewise-constant ATM forward variance term structure.
 
 use crate::{
     DomainError,
-    instrument::OptionType,
     market::MarketData,
-    math::{norm_cdf, norm_pdf},
+    surface::PositiveAxis,
     types::{PositiveF64, TimeAdvance, TimeToMaturity, Volatility},
+    vol::calibration::{CalibrationReport, VolQuote, calibrate_ssvi_from_quotes},
 };
 
-const TIME_FLOOR: f64 = 1e-8;
-const THETA_FLOOR: f64 = 1e-12;
+pub(crate) const TIME_FLOOR: f64 = 1e-8;
+pub(crate) const THETA_FLOOR: f64 = 1e-12;
 const ARB_MARGIN: f64 = 1e-6;
-
-/// Black-76 undiscounted-forward European option price:
-/// - Call: `P(0, T) * (F * N(d1) - K * N(d2))`
-/// - Put:  `P(0, T) * (K * N(-d2) - F * N(-d1))`
-#[inline]
-pub fn black76_price(
-    option_type: OptionType,
-    forward: f64,
-    strike: f64,
-    maturity: f64,
-    discount_factor: f64,
-    vol: f64,
-) -> f64 {
-    if maturity <= 0.0 || vol <= 0.0 {
-        let intrinsic = match option_type {
-            OptionType::Call => (forward - strike).max(0.0),
-            OptionType::Put => (strike - forward).max(0.0),
-        };
-        return discount_factor * intrinsic;
-    }
-    let vol_sqrt_t = vol * maturity.sqrt();
-    if vol_sqrt_t <= 1e-15 {
-        let intrinsic = match option_type {
-            OptionType::Call => (forward - strike).max(0.0),
-            OptionType::Put => (strike - forward).max(0.0),
-        };
-        return discount_factor * intrinsic;
-    }
-    let d1 = ((forward / strike).ln() + 0.5 * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t;
-    let d2 = d1 - vol_sqrt_t;
-    match option_type {
-        OptionType::Call => discount_factor * (forward * norm_cdf(d1) - strike * norm_cdf(d2)),
-        OptionType::Put => discount_factor * (strike * norm_cdf(-d2) - forward * norm_cdf(-d1)),
-    }
-}
-
-#[inline]
-fn black76_vega(forward: f64, strike: f64, maturity: f64, discount_factor: f64, vol: f64) -> f64 {
-    let sqrt_t = maturity.sqrt();
-    let vol_sqrt_t = vol * sqrt_t;
-    if vol_sqrt_t <= 1e-15 {
-        return 0.0;
-    }
-    let d1 = ((forward / strike).ln() + 0.5 * vol_sqrt_t * vol_sqrt_t) / vol_sqrt_t;
-    discount_factor * forward * norm_pdf(d1) * sqrt_t
-}
-
-/// Inverts a European option price to its unique Black-76 implied volatility via
-/// safeguarded Newton-Raphson with bisection fallback.
-///
-/// # Errors
-/// Returns [`DomainError::ImpliedVolFailure`] if inputs are non-finite/non-positive,
-/// `target_price` violates strict no-arbitrage bounds `(intrinsic, upper)`, or the solver
-/// fails to converge.
-pub fn black76_implied_vol(
-    option_type: OptionType,
-    forward: f64,
-    strike: f64,
-    maturity: f64,
-    discount_factor: f64,
-    target_price: f64,
-) -> Result<Volatility, DomainError> {
-    if !forward.is_finite()
-        || !strike.is_finite()
-        || !maturity.is_finite()
-        || !discount_factor.is_finite()
-        || !target_price.is_finite()
-    {
-        return Err(DomainError::ImpliedVolFailure {
-            reason: "inputs must be finite",
-        });
-    }
-    if forward <= 0.0 || strike <= 0.0 || maturity <= 0.0 || discount_factor <= 0.0 {
-        return Err(DomainError::ImpliedVolFailure {
-            reason: "forward, strike, maturity, and discount factor must be strictly positive",
-        });
-    }
-
-    let intrinsic = discount_factor
-        * match option_type {
-            OptionType::Call => (forward - strike).max(0.0),
-            OptionType::Put => (strike - forward).max(0.0),
-        };
-    let upper = discount_factor
-        * match option_type {
-            OptionType::Call => forward,
-            OptionType::Put => strike,
-        };
-
-    if target_price <= intrinsic || target_price >= upper {
-        return Err(DomainError::ImpliedVolFailure {
-            reason: "target price violates strict Black-76 no-arbitrage bounds",
-        });
-    }
-
-    let mut lo = 1e-8;
-    let mut hi = 5.0;
-    let mut f_lo =
-        black76_price(option_type, forward, strike, maturity, discount_factor, lo) - target_price;
-    if f_lo > 0.0 {
-        // Price is indistinguishable from intrinsic below 1e-8 volatility.
-        return Err(DomainError::ImpliedVolFailure {
-            reason: "target price is below minimum resolvable volatility (1e-8)",
-        });
-    }
-    if f_lo.abs() <= 1e-15 {
-        return Volatility::new(lo);
-    }
-
-    let mut f_hi =
-        black76_price(option_type, forward, strike, maturity, discount_factor, hi) - target_price;
-    while f_hi < 0.0 && hi < 20.0 {
-        lo = hi;
-        f_lo = f_hi;
-        hi = (hi * 2.0).min(20.0);
-        f_hi = black76_price(option_type, forward, strike, maturity, discount_factor, hi)
-            - target_price;
-    }
-    if f_hi < 0.0 {
-        return Err(DomainError::ImpliedVolFailure {
-            reason: "target price exceeds maximum volatility bracket (20.0)",
-        });
-    }
-
-    let price_tol = 1e-14 * upper.max(1.0);
-    // Start at Brenner-Subrahmanyam guess clamped inside bracket.
-    let mut sigma = (2.0 * std::f64::consts::PI / maturity).sqrt() * (target_price / upper);
-    if !sigma.is_finite() || sigma <= lo || sigma >= hi {
-        sigma = f64::midpoint(lo, hi);
-    }
-
-    for _ in 0..100 {
-        let diff = black76_price(
-            option_type,
-            forward,
-            strike,
-            maturity,
-            discount_factor,
-            sigma,
-        ) - target_price;
-
-        if diff.abs() <= price_tol || (hi - lo) <= 1e-12 * sigma.max(1.0) {
-            return Volatility::new(sigma);
-        }
-
-        if diff < 0.0 {
-            lo = sigma;
-            let _ = f_lo;
-            f_lo = diff;
-        } else {
-            hi = sigma;
-            let _ = f_hi;
-            f_hi = diff;
-        }
-
-        let vega = black76_vega(forward, strike, maturity, discount_factor, sigma);
-        let newton = if vega > 1e-14 * upper {
-            sigma - diff / vega
-        } else {
-            f64::NAN
-        };
-
-        sigma = if newton.is_finite() && newton > lo && newton < hi {
-            newton
-        } else {
-            f64::midpoint(lo, hi)
-        };
-    }
-
-    Err(DomainError::ImpliedVolFailure {
-        reason: "safeguarded Newton-bisection failed to converge within 100 iterations",
-    })
-}
 
 /// Piecewise-constant ATM forward variance curve `v(t) = theta'(t) > 0`.
 ///
@@ -312,9 +139,15 @@ impl AtmVarianceCurve {
         })
     }
 
-    /// Integrated ATM total variance `theta(t) = integral_0^t v(u) du` for `t >= 0`.
+    /// Integrated ATM total variance `theta(T) = integral_0^T v(u) du` for validated `maturity`.
     #[inline]
-    pub fn total_variance(&self, t: f64) -> f64 {
+    pub fn total_variance(&self, maturity: TimeToMaturity) -> f64 {
+        self.total_variance_raw(maturity.years())
+    }
+
+    /// Internal hot-path total variance lookup on a validated non-negative time `t`.
+    #[inline]
+    pub(crate) fn total_variance_raw(&self, t: f64) -> f64 {
         if t <= 0.0 {
             return 0.0;
         }
@@ -333,9 +166,15 @@ impl AtmVarianceCurve {
         }
     }
 
-    /// Instantaneous ATM forward variance `v(t) = theta'(t) > 0`.
+    /// Instantaneous ATM forward variance `v(T) = theta'(T) > 0`.
     #[inline]
-    pub fn forward_variance(&self, t: f64) -> f64 {
+    pub fn forward_variance(&self, maturity: TimeToMaturity) -> f64 {
+        self.forward_variance_raw(maturity.years())
+    }
+
+    /// Internal hot-path instantaneous ATM forward variance lookup on a validated non-negative `t`.
+    #[inline]
+    pub(crate) fn forward_variance_raw(&self, t: f64) -> f64 {
         if self.times.len() == 1 || t <= self.times[0] {
             return self.forward_vars[0];
         }
@@ -354,14 +193,20 @@ impl AtmVarianceCurve {
             self.base_vol
         } else {
             let t = maturity.years();
-            (self.total_variance(t) / t).sqrt()
+            (self.total_variance_raw(t) / t).sqrt()
         };
         Volatility::from_validated_raw(v.max(1e-12))
     }
 
     /// Short-end ATM forward volatility `sqrt(v(0+))`.
     #[inline]
-    pub const fn base_atm_vol(&self) -> f64 {
+    pub const fn base_atm_vol(&self) -> Volatility {
+        Volatility::from_validated_raw(self.base_vol)
+    }
+
+    /// Internal raw short-end ATM forward volatility.
+    #[inline]
+    pub(crate) const fn base_atm_vol_raw(&self) -> f64 {
         self.base_vol
     }
 
@@ -581,6 +426,16 @@ impl SsviParams {
         }
     }
 
+    /// Evaluates the power-law mixing function `phi(theta) = eta * theta^(-gamma) * (1 + theta)^(gamma - 1)`.
+    #[inline]
+    pub(crate) fn phi(self, theta: f64) -> f64 {
+        if self.eta == 0.0 {
+            0.0
+        } else {
+            self.eta * theta.powf(-self.gamma) * (1.0 + theta).powf(self.gamma - 1.0)
+        }
+    }
+
     #[inline]
     pub const fn rho(self) -> f64 {
         self.rho
@@ -622,23 +477,6 @@ impl SurfaceArbitrageReport {
     }
 }
 
-/// Single implied-volatility market quote for calibration.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct VolQuote {
-    pub strike: f64,
-    pub maturity: f64,
-    pub implied_vol: f64,
-}
-
-/// Diagnostics returned by [`ImpliedVolSurface::calibrate_from_quotes`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CalibrationReport {
-    pub rmse_vol: f64,
-    pub max_abs_error_vol: f64,
-    pub iterations: usize,
-    pub arbitrage: SurfaceArbitrageReport,
-}
-
 /// Arbitrage-free SSVI implied volatility surface parametrized over pure-spot log-moneyness `y`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImpliedVolSurface {
@@ -668,16 +506,16 @@ impl ImpliedVolSurface {
     /// Returns [`DomainError`] only if internal constants fail validation (never happens).
     pub fn reference_equity_smile(atm_vol: Volatility) -> Result<Self, DomainError> {
         let s = atm_vol.value();
-        let params = SsviParams::reference_equity();
-        // Verify parameters explicitly against Gatheral-Jacquier bounds.
-        let _ = SsviParams::new(params.rho, params.eta, params.gamma)?;
         let atm_curve = AtmVarianceCurve::from_atm_vols(&[
             (0.25, (s * 1.08).max(0.01)),
             (0.50, (s * 1.03).max(0.01)),
             (1.00, s),
             (2.00, (s * 0.96).max(0.01)),
         ])?;
-        Ok(Self { atm_curve, params })
+        Ok(Self {
+            atm_curve,
+            params: SsviParams::reference_equity(),
+        })
     }
 
     #[inline]
@@ -690,9 +528,15 @@ impl ImpliedVolSurface {
         self.params
     }
 
+    /// Short-end ATM forward volatility.
     #[inline]
-    pub const fn base_atm_vol(&self) -> f64 {
-        self.atm_curve.base_vol
+    pub const fn base_atm_vol(&self) -> Volatility {
+        self.atm_curve.base_atm_vol()
+    }
+
+    #[inline]
+    pub(crate) const fn base_atm_vol_raw(&self) -> f64 {
+        self.atm_curve.base_atm_vol_raw()
     }
 
     /// Computes total variance `w(y, t)` and exact closed-form derivatives `dw/dy`, `d2w/dy2`,
@@ -700,8 +544,8 @@ impl ImpliedVolSurface {
     #[inline]
     pub fn total_variance_and_derivs(&self, y: f64, t: f64) -> TotalVarianceJet {
         let t_eff = t.max(TIME_FLOOR);
-        let theta = self.atm_curve.total_variance(t_eff).max(THETA_FLOOR);
-        let theta_prime = self.atm_curve.forward_variance(t_eff);
+        let theta = self.atm_curve.total_variance_raw(t_eff).max(THETA_FLOOR);
+        let theta_prime = self.atm_curve.forward_variance_raw(t_eff);
 
         if self.params.eta == 0.0 {
             return TotalVarianceJet {
@@ -712,9 +556,7 @@ impl ImpliedVolSurface {
             };
         }
 
-        let phi = self.params.eta
-            * theta.powf(-self.params.gamma)
-            * (1.0 + theta).powf(self.params.gamma - 1.0);
+        let phi = self.params.phi(theta);
         let lambda = (1.0 - self.params.gamma) / (1.0 + theta);
         eval_ssvi_jet_from_slice(y, theta, theta_prime, phi, self.params.rho, lambda)
     }
@@ -740,20 +582,18 @@ impl ImpliedVolSurface {
     pub fn check_arbitrage(
         &self,
         y_range: (f64, f64),
-        t_range: (f64, f64),
         n_y: usize,
-        n_t: usize,
+        t_axis: PositiveAxis,
     ) -> SurfaceArbitrageReport {
         let ny = n_y.max(2);
-        let nt = n_t.max(2);
+        let nt = t_axis.steps();
         let mut min_calendar_dw_dt = f64::INFINITY;
         let mut min_butterfly_denom = f64::INFINITY;
         let mut calendar_violations = 0usize;
         let mut butterfly_violations = 0usize;
 
         for it in 0..nt {
-            let ft = (it as f64) / ((nt - 1) as f64);
-            let t = t_range.0 + ft * (t_range.1 - t_range.0);
+            let t = t_axis.value_at(it);
             for iy in 0..ny {
                 let fy = (iy as f64) / ((ny - 1) as f64);
                 let y = y_range.0 + fy * (y_range.1 - y_range.0);
@@ -847,7 +687,7 @@ impl ImpliedVolSurface {
         }
     }
 
-    /// Calibrates an arbitrage-free SSVI surface from market implied-volatility quotes `(K, T, iv)`
+    /// Calibrates an arbitrage-free SSVI surface from validated [`VolQuote`]s
     /// using deterministic Nelder-Mead optimization in pure-spot coordinates (Buehler 2006).
     ///
     /// # Errors
@@ -857,152 +697,8 @@ impl ImpliedVolSurface {
         quotes: &[VolQuote],
         market: &MarketData,
     ) -> Result<(Self, CalibrationReport), DomainError> {
-        let pure_quotes = convert_quotes_to_pure_spot(quotes, market)?;
-
-        // Group quotes by maturity and estimate initial ATM total variances.
-        let (maturities, initial_theta) = estimate_initial_atm_thetas(&pure_quotes)?;
-        let base_curve = build_atm_curve_from_thetas(&maturities, &initial_theta)?;
-
-        // Nelder-Mead in unconstrained 3D parameters: (rho_u, eta_u, gamma_u)
-        // Mapped cleanly inside Theorem 4.2 bounds via smooth transforms.
-        let objective = |x: [f64; 3], curve: &AtmVarianceCurve| -> f64 {
-            let Some(params) = decode_ssvi_params(x) else {
-                return 1e6;
-            };
-            let surf = Self::new(curve.clone(), params);
-            let mut sum_sq = 0.0;
-            for &(t, y, target_iv) in &pure_quotes {
-                let jet = surf.total_variance_and_derivs(y, t);
-                let model_iv = (jet.w / t.max(TIME_FLOOR)).max(0.0).sqrt();
-                let diff = model_iv - target_iv;
-                sum_sq += diff * diff;
-            }
-            sum_sq / (pure_quotes.len() as f64)
-        };
-
-        let init = encode_ssvi_params(SsviParams::reference_equity());
-        let (best_x, iters1) = nelder_mead_3d(init, 250, 1e-9, |x| objective(x, &base_curve));
-        let mut params = decode_ssvi_params(best_x).unwrap_or_else(SsviParams::reference_equity);
-
-        // Short ATM theta refinement pass holding (rho, eta, gamma) fixed, then one more NM pass.
-        let refined_theta = refine_atm_thetas(&maturities, &initial_theta, &pure_quotes, params);
-        let refined_curve =
-            build_atm_curve_from_thetas(&maturities, &refined_theta).unwrap_or(base_curve);
-        let (best_x2, iters2) =
-            nelder_mead_3d(best_x, 200, 1e-10, |x| objective(x, &refined_curve));
-        if let Some(p2) = decode_ssvi_params(best_x2) {
-            params = p2;
-        }
-
-        let final_theta = refine_atm_thetas(&maturities, &refined_theta, &pure_quotes, params);
-        let final_curve =
-            build_atm_curve_from_thetas(&maturities, &final_theta).unwrap_or(refined_curve);
-        let surface = Self::new(final_curve, params);
-
-        let mut sum_sq = 0.0;
-        let mut max_abs = 0.0_f64;
-        for &(t, y, target_iv) in &pure_quotes {
-            let jet = surface.total_variance_and_derivs(y, t);
-            let model_iv = (jet.w / t.max(TIME_FLOOR)).max(0.0).sqrt();
-            let err = (model_iv - target_iv).abs();
-            sum_sq += err * err;
-            if err > max_abs {
-                max_abs = err;
-            }
-        }
-        let rmse_vol = (sum_sq / (pure_quotes.len() as f64)).sqrt();
-        let min_t = maturities.first().copied().unwrap_or(0.1).max(0.05);
-        let max_t = maturities.last().copied().unwrap_or(1.0).max(min_t + 0.1);
-        let arbitrage = surface.check_arbitrage((-1.5, 1.5), (min_t, max_t), 41, 21);
-
-        Ok((
-            surface,
-            CalibrationReport {
-                rmse_vol,
-                max_abs_error_vol: max_abs,
-                iterations: iters1 + iters2,
-                arbitrage,
-            },
-        ))
+        calibrate_ssvi_from_quotes(quotes, market)
     }
-}
-
-fn convert_quotes_to_pure_spot(
-    quotes: &[VolQuote],
-    market: &MarketData,
-) -> Result<Vec<(f64, f64, f64)>, DomainError> {
-    if quotes.len() < 3 {
-        return Err(DomainError::CalibrationFailure {
-            reason: "at least 3 volatility quotes are required for SSVI calibration",
-        });
-    }
-
-    let growth_at = |t: f64| -> f64 {
-        (market.discount_curve.integral_raw(t) - market.borrow_curve.integral_raw(t)).exp()
-    };
-    let d_pv_0: f64 = market
-        .dividends
-        .as_slice()
-        .iter()
-        .map(|d| d.amount() / growth_at(d.ex_time()))
-        .sum();
-    let x0 = market.spot.value() - d_pv_0;
-    if x0 <= 0.0 || !x0.is_finite() {
-        return Err(DomainError::CalibrationFailure {
-            reason: "spot minus total PV of discrete dividends must be strictly positive",
-        });
-    }
-
-    let mut pure_quotes = Vec::with_capacity(quotes.len());
-    for q in quotes {
-        if !q.strike.is_finite()
-            || !q.maturity.is_finite()
-            || !q.implied_vol.is_finite()
-            || q.strike <= 0.0
-            || q.maturity <= 0.0
-            || q.implied_vol <= 0.0
-        {
-            return Err(DomainError::CalibrationFailure {
-                reason: "all quote fields (strike, maturity, implied_vol) must be finite and > 0",
-            });
-        }
-        let g_t = growth_at(q.maturity);
-        let f_x = x0 * g_t;
-        let (y_pure, iv_pure) = if market.dividends.is_empty() {
-            ((q.strike / f_x).ln(), q.implied_vol)
-        } else {
-            let d_pv_t: f64 = market
-                .dividends
-                .as_slice()
-                .iter()
-                .filter(|d| d.ex_time() > q.maturity)
-                .map(|d| d.amount() / growth_at(d.ex_time()))
-                .sum::<f64>()
-                * g_t;
-            let k_pure = q.strike - d_pv_t;
-            if k_pure <= 0.0 {
-                return Err(DomainError::CalibrationFailure {
-                    reason: "quote strike must exceed future dividend PV for pure-spot conversion",
-                });
-            }
-            let ttm = TimeToMaturity::new(q.maturity)?;
-            let f_mkt = market.forward_price(ttm);
-            let df = market.discount_curve.discount_factor(ttm).value();
-            let call_px = black76_price(
-                OptionType::Call,
-                f_mkt,
-                q.strike,
-                q.maturity,
-                df,
-                q.implied_vol,
-            );
-            let iv_p = black76_implied_vol(OptionType::Call, f_x, k_pure, q.maturity, df, call_px)?
-                .value();
-            ((k_pure / f_x).ln(), iv_p)
-        };
-        pure_quotes.push((q.maturity, y_pure, iv_pure));
-    }
-    Ok(pure_quotes)
 }
 
 /// Core cancellation-free SSVI slice evaluation used by both [`ImpliedVolSurface`] and
@@ -1040,226 +736,4 @@ pub(crate) fn eval_ssvi_jet_from_slice(
         d2w_dy2,
         dw_dt,
     }
-}
-
-fn estimate_initial_atm_thetas(
-    pure_quotes: &[(f64, f64, f64)],
-) -> Result<(Vec<f64>, Vec<f64>), DomainError> {
-    let mut sorted = pure_quotes.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut maturities = Vec::new();
-    let mut thetas = Vec::new();
-
-    let mut idx = 0;
-    while idx < sorted.len() {
-        let t0 = sorted[idx].0;
-        let mut slice = Vec::new();
-        while idx < sorted.len() && (sorted[idx].0 - t0).abs() <= 1e-6 {
-            slice.push((sorted[idx].1, sorted[idx].2 * sorted[idx].2 * t0));
-            idx += 1;
-        }
-        slice.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        // Linearly interpolate total variance at y = 0 (or pick nearest quote).
-        let theta_est = if slice.len() == 1 || slice[0].0 >= 0.0 {
-            slice[0].1
-        } else if slice[slice.len() - 1].0 <= 0.0 {
-            slice[slice.len() - 1].1
-        } else {
-            let mut val = slice[0].1;
-            for pair in slice.windows(2) {
-                if pair[0].0 <= 0.0 && pair[1].0 >= 0.0 {
-                    let frac = (0.0 - pair[0].0) / (pair[1].0 - pair[0].0).max(1e-12);
-                    val = pair[0].1 + frac * (pair[1].1 - pair[0].1);
-                    break;
-                }
-            }
-            val
-        };
-        maturities.push(t0);
-        thetas.push(theta_est.max(THETA_FLOOR));
-    }
-
-    // Enforce strict monotonicity across maturity buckets for initial guess.
-    for i in 1..thetas.len() {
-        if thetas[i] <= thetas[i - 1] {
-            thetas[i] = thetas[i - 1] + 1e-4 * (maturities[i] - maturities[i - 1]).max(1e-3);
-        }
-    }
-
-    if maturities.is_empty() {
-        return Err(DomainError::CalibrationFailure {
-            reason: "no maturity buckets found in quotes",
-        });
-    }
-    Ok((maturities, thetas))
-}
-
-fn build_atm_curve_from_thetas(
-    maturities: &[f64],
-    thetas: &[f64],
-) -> Result<AtmVarianceCurve, DomainError> {
-    let mut pillars = Vec::with_capacity(maturities.len());
-    let mut prev_theta = 0.0;
-    for (&t, &th) in maturities.iter().zip(thetas) {
-        let safe_th = th.max(prev_theta + 1e-8);
-        pillars.push((t, (safe_th / t).sqrt()));
-        prev_theta = safe_th;
-    }
-    AtmVarianceCurve::from_atm_vols(&pillars)
-}
-
-fn refine_atm_thetas(
-    maturities: &[f64],
-    thetas: &[f64],
-    pure_quotes: &[(f64, f64, f64)],
-    params: SsviParams,
-) -> Vec<f64> {
-    let mut out = thetas.to_vec();
-    for (mi, &t_m) in maturities.iter().enumerate() {
-        let mut sum_ratio = 0.0;
-        let mut count = 0usize;
-        let mut th = out[mi].max(THETA_FLOOR);
-        for &(t, y, target_iv) in pure_quotes {
-            if (t - t_m).abs() <= 1e-6 {
-                let phi = params.eta * th.powf(-params.gamma) * (1.0 + th).powf(params.gamma - 1.0);
-                let z = phi * y + params.rho;
-                let r = (z * z + 1.0 - params.rho * params.rho).sqrt();
-                let smile_mult = 0.5 * (1.0 + params.rho * phi * y + r);
-                let target_w = target_iv * target_iv * t;
-                if smile_mult > 1e-6 {
-                    sum_ratio += target_w / smile_mult;
-                    count += 1;
-                }
-            }
-        }
-        if count > 0 {
-            th = (sum_ratio / (count as f64)).max(THETA_FLOOR);
-            out[mi] = th;
-        }
-    }
-    // Keep strictly increasing across maturities.
-    for i in 1..out.len() {
-        let min_next = out[i - 1] + 1e-6 * (maturities[i] - maturities[i - 1]).max(1e-3);
-        if out[i] < min_next {
-            out[i] = min_next;
-        }
-    }
-    out
-}
-
-#[inline]
-fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        let e = (-x).exp();
-        1.0 / (1.0 + e)
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
-}
-
-#[inline]
-fn logit(p: f64) -> f64 {
-    let pc = p.clamp(1e-6, 1.0 - 1e-6);
-    (pc / (1.0 - pc)).ln()
-}
-
-fn encode_ssvi_params(p: SsviParams) -> [f64; 3] {
-    let rho_u = logit((p.rho + 0.99) / 1.98);
-    let gamma_u = logit((p.gamma - 0.02) / 0.48);
-    let max_eta = SsviParams::max_arbitrage_free_eta(p.rho, p.gamma);
-    let eta_u = logit(p.eta / max_eta.max(1e-6));
-    [rho_u, eta_u, gamma_u]
-}
-
-fn decode_ssvi_params(u: [f64; 3]) -> Option<SsviParams> {
-    let rho = -0.99 + 1.98 * sigmoid(u[0]);
-    let gamma = 0.02 + 0.48 * sigmoid(u[2]);
-    let max_eta = SsviParams::max_arbitrage_free_eta(rho, gamma);
-    let eta = (max_eta * 0.995) * sigmoid(u[1]);
-    SsviParams::new(rho, eta, gamma).ok()
-}
-
-/// Deterministic 3D Nelder-Mead simplex optimizer (zero external dependencies, zero panics).
-fn nelder_mead_3d<F: Fn([f64; 3]) -> f64>(
-    x0: [f64; 3],
-    max_iters: usize,
-    tol: f64,
-    f: F,
-) -> ([f64; 3], usize) {
-    let mut simplex = [
-        (x0, f(x0)),
-        ([x0[0] + 0.6, x0[1], x0[2]], 0.0),
-        ([x0[0], x0[1] + 0.6, x0[2]], 0.0),
-        ([x0[0], x0[1], x0[2] + 0.6], 0.0),
-    ];
-    for vertex in &mut simplex[1..] {
-        vertex.1 = f(vertex.0);
-    }
-
-    let mut iters = 0;
-    while iters < max_iters {
-        iters += 1;
-        simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
-        if (simplex[3].1 - simplex[0].1).abs() <= tol {
-            break;
-        }
-
-        let mut c = [0.0; 3];
-        for vertex in &simplex[..3] {
-            for j in 0..3 {
-                c[j] += vertex.0[j] / 3.0;
-            }
-        }
-        let worst = simplex[3].0;
-        let xr = [
-            c[0] + (c[0] - worst[0]),
-            c[1] + (c[1] - worst[1]),
-            c[2] + (c[2] - worst[2]),
-        ];
-        let fr = f(xr);
-
-        if fr < simplex[0].1 {
-            let xe = [
-                c[0] + 2.0 * (xr[0] - c[0]),
-                c[1] + 2.0 * (xr[1] - c[1]),
-                c[2] + 2.0 * (xr[2] - c[2]),
-            ];
-            let fe = f(xe);
-            simplex[3] = if fe < fr { (xe, fe) } else { (xr, fr) };
-        } else if fr < simplex[2].1 {
-            simplex[3] = (xr, fr);
-        } else {
-            let xc = if fr < simplex[3].1 {
-                [
-                    c[0] + 0.5 * (xr[0] - c[0]),
-                    c[1] + 0.5 * (xr[1] - c[1]),
-                    c[2] + 0.5 * (xr[2] - c[2]),
-                ]
-            } else {
-                [
-                    c[0] + 0.5 * (worst[0] - c[0]),
-                    c[1] + 0.5 * (worst[1] - c[1]),
-                    c[2] + 0.5 * (worst[2] - c[2]),
-                ]
-            };
-            let fc = f(xc);
-            if fc < simplex[3].1.min(fr) {
-                simplex[3] = (xc, fc);
-            } else {
-                let best = simplex[0].0;
-                for vertex in &mut simplex[1..] {
-                    for j in 0..3 {
-                        vertex.0[j] = best[j] + 0.5 * (vertex.0[j] - best[j]);
-                    }
-                    vertex.1 = f(vertex.0);
-                }
-            }
-        }
-    }
-
-    simplex.sort_by(|a, b| a.1.total_cmp(&b.1));
-    (simplex[0].0, iters)
 }

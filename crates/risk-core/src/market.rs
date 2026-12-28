@@ -430,9 +430,43 @@ impl MarketData {
         let adj =
             self.dividends
                 .escrowed_adjustment(maturity, &self.discount_curve, &self.borrow_curve);
-        let growth =
-            (self.discount_curve.integral_raw(t) - self.borrow_curve.integral_raw(t)).exp();
-        (self.spot.value() - adj) * growth
+        (self.spot.value() - adj) * self.pure_growth(t)
+    }
+
+    /// Cumulative deterministic growth factor `G(t) = exp(integral_0^t (r(u) - q(u)) du)`.
+    #[inline]
+    pub(crate) fn pure_growth(&self, t: f64) -> f64 {
+        if t <= 0.0 {
+            return 1.0;
+        }
+        (self.discount_curve.integral_raw(t) - self.borrow_curve.integral_raw(t)).exp()
+    }
+
+    /// Total discounted discrete cash dividends at `t = 0`: `D_pv(0) = sum_{all t_i} D_i / G(t_i)`.
+    #[inline]
+    pub(crate) fn total_dividend_pv_0(&self) -> f64 {
+        self.dividends
+            .as_slice()
+            .iter()
+            .map(|d| d.amount() / self.pure_growth(d.ex_time()))
+            .sum()
+    }
+
+    /// Present value at time `t` of remaining discrete cash dividends `t_i > t`:
+    /// `D_pv(t) = G(t) * sum_{t_i > t} D_i / G(t_i)`.
+    #[inline]
+    pub(crate) fn remaining_dividend_pv_at(&self, t: f64) -> f64 {
+        if self.dividends.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = self
+            .dividends
+            .as_slice()
+            .iter()
+            .filter(|d| d.ex_time() > t)
+            .map(|d| d.amount() / self.pure_growth(d.ex_time()))
+            .sum();
+        self.pure_growth(t) * sum
     }
 
     /// Returns a copy of `MarketData` with valuation time advanced by `dt`.

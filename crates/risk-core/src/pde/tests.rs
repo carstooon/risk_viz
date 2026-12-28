@@ -5,6 +5,7 @@ use crate::{
     market::{CashDividend, DividendSchedule, MarketData, YieldCurve},
     math::norm_cdf,
     portfolio::{AnalyticKind, RiskMetric},
+    surface::{NonNegativeAxis, PositiveAxis, SurfaceAxes},
     types::{Rate, Spot, Volatility},
 };
 

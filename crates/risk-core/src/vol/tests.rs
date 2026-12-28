@@ -9,7 +9,10 @@ use crate::{
     },
     portfolio::RiskMetric,
     surface::{NonNegativeAxis, PositiveAxis, SurfaceAxes},
-    types::{Rate, Spot, Strike, TimeAdvance, TimeToMaturity, Volatility},
+    types::{
+        DiscountFactor, NonNegativeF64, PositiveF64, Rate, Spot, Strike, TimeAdvance,
+        TimeToMaturity, Volatility,
+    },
     vol::{
         AtmVarianceCurve, ImpliedVolSurface, LocalVolConfig, LocalVolSurface, SsviParams, VolQuote,
         VolStickyRule, black76_implied_vol, black76_price, reference_local_vol_market,
@@ -84,44 +87,57 @@ fn no_arbitrage_validation_rejects_calendar_and_butterfly_arbitrage() {
     assert!(SsviParams::new(0.0, 0.5, 0.6).is_err());
     assert!(SsviParams::new(0.0, -0.1, 0.5).is_err());
 
-    // Reference equity smile must pass full grid arbitrage check cleanly.
+    // Reference equity smile constants must satisfy SsviParams::new and pass full grid arbitrage check.
+    let ref_p = SsviParams::reference_equity();
+    assert!(SsviParams::new(ref_p.rho(), ref_p.eta(), ref_p.gamma()).is_ok());
     let iv = ImpliedVolSurface::reference_equity_smile(Volatility::new(0.20).unwrap()).unwrap();
-    let report = iv.check_arbitrage((-2.0, 2.0), (0.05, 2.0), 61, 41);
+    let t_axis = PositiveAxis::new(0.05, 2.0, 41).unwrap();
+    let report = iv.check_arbitrage((-2.0, 2.0), 61, t_axis);
     assert!(
         report.is_arbitrage_free(),
         "expected arbitrage-free reference smile, got {report:?}"
     );
+
+    // VolQuote rejects invalid inputs at construction ("Parse, don't validate").
+    assert!(VolQuote::from_raw(-10.0, 1.0, 0.2).is_err());
+    assert!(VolQuote::from_raw(100.0, 0.0, 0.2).is_err());
+    assert!(VolQuote::from_raw(100.0, 1.0, f64::NAN).is_err());
 }
 
 #[test]
 fn black76_implied_vol_roundtrip_and_bounds() {
-    let f = 103.5;
-    let df = 0.965;
+    let f = PositiveF64::new(103.5, "forward").unwrap();
+    let df = DiscountFactor::new(0.965).unwrap();
     for ot in [OptionType::Call, OptionType::Put] {
-        for &k in &[65.0, 90.0, 103.5, 120.0, 150.0] {
-            for &t in &[0.1, 0.5, 1.5] {
-                for &vol in &[0.08, 0.20, 0.45, 0.85] {
+        for &k_raw in &[65.0, 90.0, 103.5, 120.0, 150.0] {
+            let k = Strike::new(k_raw).unwrap();
+            for &t_raw in &[0.1, 0.5, 1.5] {
+                let t = TimeToMaturity::new(t_raw).unwrap();
+                for &vol_raw in &[0.08, 0.20, 0.45, 0.85] {
+                    let vol = Volatility::new(vol_raw).unwrap();
                     let px = black76_price(ot, f, k, t, df, vol);
-                    let intrinsic = df
+                    let intrinsic = df.value()
                         * match ot {
-                            OptionType::Call => (f - k).max(0.0),
-                            OptionType::Put => (k - f).max(0.0),
+                            OptionType::Call => (f.value() - k_raw).max(0.0),
+                            OptionType::Put => (k_raw - f.value()).max(0.0),
                         };
                     // Skip extreme deep-OTM/short-tenor combinations where price underflows to intrinsic.
                     if px <= intrinsic + 1e-13 {
                         continue;
                     }
-                    let got = black76_implied_vol(ot, f, k, t, df, px).unwrap().value();
+                    let target = NonNegativeF64::new(px, "target_price").unwrap();
+                    let got = black76_implied_vol(ot, f, k, t, df, target).unwrap();
                     let px_rt = black76_price(ot, f, k, t, df, got);
                     assert!(
                         (px_rt - px).abs() < 1e-12,
-                        "IV price roundtrip failed ({ot:?}, K={k}, T={t}, vol={vol}): px_err={}",
+                        "IV price roundtrip failed ({ot:?}, K={k_raw}, T={t_raw}, vol={vol_raw}): px_err={}",
                         (px_rt - px).abs()
                     );
                     if px > intrinsic + 1e-4 {
                         assert!(
-                            (got - vol).abs() < 1e-7,
-                            "IV vol roundtrip failed ({ot:?}, K={k}, T={t}, vol={vol}): got {got}"
+                            (got.value() - vol_raw).abs() < 1e-7,
+                            "IV vol roundtrip failed ({ot:?}, K={k_raw}, T={t_raw}, vol={vol_raw}): got {}",
+                            got.value()
                         );
                     }
                 }
@@ -130,12 +146,30 @@ fn black76_implied_vol_roundtrip_and_bounds() {
     }
 
     // Arbitrage-violating prices must return ImpliedVolFailure.
+    let f100 = PositiveF64::new(100.0, "forward").unwrap();
+    let t1 = TimeToMaturity::new(1.0).unwrap();
     assert!(matches!(
-        black76_implied_vol(OptionType::Call, 100.0, 90.0, 1.0, 1.0, 5.0).unwrap_err(),
+        black76_implied_vol(
+            OptionType::Call,
+            f100,
+            Strike::new(90.0).unwrap(),
+            t1,
+            DiscountFactor::ONE,
+            NonNegativeF64::new(5.0, "target").unwrap(),
+        )
+        .unwrap_err(),
         DomainError::ImpliedVolFailure { .. }
     ));
     assert!(matches!(
-        black76_implied_vol(OptionType::Put, 100.0, 110.0, 1.0, 1.0, 115.0).unwrap_err(),
+        black76_implied_vol(
+            OptionType::Put,
+            f100,
+            Strike::new(110.0).unwrap(),
+            t1,
+            DiscountFactor::ONE,
+            NonNegativeF64::new(115.0, "target").unwrap(),
+        )
+        .unwrap_err(),
         DomainError::ImpliedVolFailure { .. }
     ));
 }
@@ -166,12 +200,11 @@ fn calibrate_from_quotes_recovers_zero_div_and_dividend_ssvi_smiles() {
     let mut quotes_no_div = Vec::new();
     for &t in &[0.25, 0.5, 1.0] {
         let ttm = TimeToMaturity::new(t).unwrap();
-        for &k in &[80.0, 90.0, 100.0, 110.0, 120.0] {
-            quotes_no_div.push(VolQuote {
-                strike: k,
-                maturity: t,
-                implied_vol: lv_no_div.market_implied_vol(k, ttm).unwrap(),
-            });
+        let mat = PositiveF64::new(t, "quote_maturity").unwrap();
+        for &k_raw in &[80.0, 90.0, 100.0, 110.0, 120.0] {
+            let strike = Strike::new(k_raw).unwrap();
+            let iv = lv_no_div.market_implied_vol(strike, ttm).unwrap();
+            quotes_no_div.push(VolQuote::new(strike, mat, iv));
         }
     }
     let (cal_no_div, rep_no_div) =
@@ -183,7 +216,7 @@ fn calibrate_from_quotes_recovers_zero_div_and_dividend_ssvi_smiles() {
         rep_no_div.max_abs_error_vol
     );
     assert!(rep_no_div.arbitrage.is_arbitrage_free());
-    assert!(cal_no_div.base_atm_vol() > 0.15);
+    assert!(cal_no_div.base_atm_vol().value() > 0.15);
 
     // 2) Discrete cash dividend market (reference market)
     let mkt_div = reference_market().unwrap();
@@ -197,12 +230,11 @@ fn calibrate_from_quotes_recovers_zero_div_and_dividend_ssvi_smiles() {
     let mut quotes_div = Vec::new();
     for &t in &[0.25, 0.5, 1.0] {
         let ttm = TimeToMaturity::new(t).unwrap();
-        for &k in &[80.0, 90.0, 100.0, 110.0, 120.0] {
-            quotes_div.push(VolQuote {
-                strike: k,
-                maturity: t,
-                implied_vol: lv_div.market_implied_vol(k, ttm).unwrap(),
-            });
+        let mat = PositiveF64::new(t, "quote_maturity").unwrap();
+        for &k_raw in &[80.0, 90.0, 100.0, 110.0, 120.0] {
+            let strike = Strike::new(k_raw).unwrap();
+            let iv = lv_div.market_implied_vol(strike, ttm).unwrap();
+            quotes_div.push(VolQuote::new(strike, mat, iv));
         }
     }
     let (_cal_div, rep_div) =
@@ -244,22 +276,25 @@ fn dupire_roundtrip_zero_dividends_with_term_structure() {
     let mut max_err_bps = 0.0_f64;
     for &t in &[0.25, 0.5, 1.0, 1.5] {
         let ttm = TimeToMaturity::new(t).unwrap();
-        let fwd = mkt.forward_price(ttm);
-        let df = mkt.discount_curve.discount_factor(ttm).value();
+        let fwd = PositiveF64::new(mkt.forward_price(ttm), "forward").unwrap();
+        let df = mkt.discount_curve.discount_factor(ttm);
         for &k in &[80.0, 90.0, 100.0, 110.0, 120.0] {
-            let ot = if k < fwd {
+            let strike = Strike::new(k).unwrap();
+            let ot = if k < fwd.value() {
                 OptionType::Put
             } else {
                 OptionType::Call
             };
-            let target_iv = lv.market_implied_vol(k, ttm).unwrap();
+            let target_iv = lv.market_implied_vol(strike, ttm).unwrap().value();
             let inst = Instrument::Vanilla {
                 option_type: ot,
-                strike: Strike::new(k).unwrap(),
+                strike,
                 maturity: ttm,
             };
-            let pde_px = price_instrument_pde(&inst, &mkt, cfg).unwrap().pv;
-            let got_iv = black76_implied_vol(ot, fwd, k, t, df, pde_px)
+            let pde_px =
+                NonNegativeF64::new(price_instrument_pde(&inst, &mkt, cfg).unwrap().pv, "pde_px")
+                    .unwrap();
+            let got_iv = black76_implied_vol(ot, fwd, strike, ttm, df, pde_px)
                 .unwrap()
                 .value();
             let err_bps = (got_iv - target_iv).abs() * 1e4;
@@ -274,7 +309,10 @@ fn dupire_roundtrip_zero_dividends_with_term_structure() {
             );
         }
     }
-    let diag = lv.diagnose((50.0, 180.0), (0.01, 1.5), 60, 40);
+    let diag = lv.diagnose(
+        PositiveAxis::new(50.0, 180.0, 60).unwrap(),
+        PositiveAxis::new(0.01, 1.5, 40).unwrap(),
+    );
     assert!(diag.min_butterfly_denom > 0.0);
     assert!(max_err_bps < 20.0);
 }
@@ -294,22 +332,25 @@ fn dupire_roundtrip_discrete_cash_dividends_pure_spot() {
 
     for &t in &[0.20, 0.50, 1.00] {
         let ttm = TimeToMaturity::new(t).unwrap();
-        let fwd = mkt.forward_price(ttm);
-        let df = mkt.discount_curve.discount_factor(ttm).value();
+        let fwd = PositiveF64::new(mkt.forward_price(ttm), "forward").unwrap();
+        let df = mkt.discount_curve.discount_factor(ttm);
         for &k in &[85.0, 95.0, 100.0, 110.0, 120.0] {
-            let ot = if k < fwd {
+            let strike = Strike::new(k).unwrap();
+            let ot = if k < fwd.value() {
                 OptionType::Put
             } else {
                 OptionType::Call
             };
-            let target_iv = lv.market_implied_vol(k, ttm).unwrap();
+            let target_iv = lv.market_implied_vol(strike, ttm).unwrap().value();
             let inst = Instrument::Vanilla {
                 option_type: ot,
-                strike: Strike::new(k).unwrap(),
+                strike,
                 maturity: ttm,
             };
-            let pde_px = price_instrument_pde(&inst, &mkt, cfg).unwrap().pv;
-            let got_iv = black76_implied_vol(ot, fwd, k, t, df, pde_px)
+            let pde_px =
+                NonNegativeF64::new(price_instrument_pde(&inst, &mkt, cfg).unwrap().pv, "pde_px")
+                    .unwrap();
+            let got_iv = black76_implied_vol(ot, fwd, strike, ttm, df, pde_px)
                 .unwrap()
                 .value();
             let err_bps = (got_iv - target_iv).abs() * 1e4;
@@ -323,22 +364,25 @@ fn dupire_roundtrip_discrete_cash_dividends_pure_spot() {
     }
 }
 
-#[test]
-fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
-    let params = SsviParams::new(-0.65, 0.80, 0.50).unwrap();
+fn sticky_test_market(gamma: f64) -> MarketData {
+    let params = SsviParams::new(-0.65, 0.80, gamma).unwrap();
     let iv = ImpliedVolSurface::new(
         AtmVarianceCurve::flat(Volatility::new(0.20).unwrap()),
         params,
     );
-    let mkt = MarketData {
+    MarketData {
         spot: Spot::new(100.0).unwrap(),
         discount_curve: YieldCurve::flat(Rate::new(0.03).unwrap()),
         borrow_curve: YieldCurve::flat(Rate::ZERO),
         dividends: DividendSchedule::empty(),
         flat_vol: Volatility::new(0.20).unwrap(),
-        vol_surface: Some(iv.clone()),
-    };
+        vol_surface: Some(iv),
+    }
+}
 
+#[test]
+fn sticky_rule_delta_ordering_matches_smile_theory() {
+    let mkt = sticky_test_market(0.50);
     let call = Instrument::Vanilla {
         option_type: OptionType::Call,
         strike: Strike::new(100.0).unwrap(),
@@ -367,16 +411,8 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
     );
 
     // Verify StickyStrike and StickyDelta Deltas against exact BS and smile-adjusted formulas.
-    // Use gamma = 0.35 (smooth t -> 0 limit) for tight numerical accuracy, and verify ordering on gamma = 0.50 above.
-    let smooth_params = SsviParams::new(-0.65, 0.80, 0.35).unwrap();
-    let smooth_iv = ImpliedVolSurface::new(
-        AtmVarianceCurve::flat(Volatility::new(0.20).unwrap()),
-        smooth_params,
-    );
-    let smooth_mkt = MarketData {
-        vol_surface: Some(smooth_iv.clone()),
-        ..mkt.clone()
-    };
+    let smooth_mkt = sticky_test_market(0.35);
+    let smooth_iv = smooth_mkt.vol_surface.as_ref().unwrap();
     let gs_ss = price_instrument_pde(&call, &smooth_mkt, cfg_ss).unwrap();
     let gs_sd = price_instrument_pde(&call, &smooth_mkt, cfg_sd).unwrap();
 
@@ -387,7 +423,7 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
     let bs_mkt = MarketData {
         vol_surface: None,
         flat_vol: Volatility::new(iv_k).unwrap(),
-        ..mkt.clone()
+        ..mkt
     };
     let g_bs = price_instrument_pde(&call, &bs_mkt, PdeConfig::accurate()).unwrap();
     assert!(
@@ -408,10 +444,19 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
         gs_sd.delta,
         expected_sd_delta
     );
+}
 
-    // Surface consistency check across all three sticky rules on SpotVsVol & SpotVsTime.
+#[test]
+fn sticky_rule_surfaces_match_direct_portfolio_evaluation() {
+    let mkt = sticky_test_market(0.50);
+    let call = Instrument::Vanilla {
+        option_type: OptionType::Call,
+        strike: Strike::new(100.0).unwrap(),
+        maturity: TimeToMaturity::new(1.0).unwrap(),
+    };
     let mut pf = crate::instrument::Portfolio::new();
     pf.add_position(call, 1.0).unwrap();
+
     let axes_vol = SurfaceAxes::SpotVsVol {
         spot: PositiveAxis::new(85.0, 115.0, 7).unwrap(),
         vol: PositiveAxis::new(0.15, 0.25, 3).unwrap(),
@@ -422,6 +467,7 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
         time_advance: NonNegativeAxis::new(0.0, 0.4, 5).unwrap(),
         vol: mkt.flat_vol,
     };
+
     for rule in VolStickyRule::ALL {
         let cfg = PdeConfig::interactive().with_sticky_rule(rule);
         for metric in [
@@ -432,7 +478,6 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
             RiskMetric::Vanna,
         ] {
             let test_cfg = if metric == RiskMetric::Vanna && rule != VolStickyRule::StickyLocalVol {
-                // High-order cross-derivative dVega/dA resolves cleanly with denser sticky anchors.
                 cfg.with_local_vol_config(
                     LocalVolConfig::default()
                         .with_sticky_anchor_count(25)
@@ -446,7 +491,6 @@ fn sticky_strike_vs_sticky_delta_vs_local_vol_ordering_and_surfaces() {
             assert!(s_vol.values.iter().all(|v| v.is_finite()));
             assert!(s_time.values.iter().all(|v| v.is_finite()));
 
-            // Center point (S=100, Vol=20%, t=0) matches direct portfolio evaluation.
             let direct = price_portfolio_pde(&pf, &mkt, TimeAdvance::ZERO, cfg)
                 .unwrap()
                 .metric(metric);

@@ -178,13 +178,32 @@ pub enum SurfaceAxes {
     },
 }
 
+/// Semantic category of a [`RiskSurface`] heightfield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SurfaceKind {
+    /// Portfolio risk metric (`PV`, `Delta`, `Gamma`, `Vega`, `Vanna`, `Volga`, `Charm`, `Theta`).
+    RiskMetric(RiskMetric),
+    /// Market-consistent Black-76 implied volatility surface (in `%`).
+    ImpliedVol,
+    /// Dupire spot local volatility surface (in `%`).
+    LocalVol,
+}
+
+impl SurfaceKind {
+    /// Returns `true` for strictly positive volatility inspection surfaces.
+    #[inline]
+    pub const fn is_volatility_surface(self) -> bool {
+        matches!(self, Self::ImpliedVol | Self::LocalVol)
+    }
+}
+
 /// Rendering-friendly flat 2D heightfield produced by `risk-core` and consumed by `risk-viz`.
 ///
 /// Values are stored in row-major order: `values[iy * nx + ix]` corresponds to
 /// `(x_axis[ix], y_axis[iy])`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RiskSurface {
-    pub metric: RiskMetric,
+    pub kind: SurfaceKind,
     pub x_label: &'static str,
     pub y_label: &'static str,
     pub z_label: &'static str,
@@ -322,7 +341,7 @@ pub(crate) fn build_surface(
     values: Vec<f32>,
 ) -> RiskSurface {
     build_custom_surface(
-        metric,
+        SurfaceKind::RiskMetric(metric),
         x_label,
         y_label,
         metric.label(),
@@ -333,7 +352,7 @@ pub(crate) fn build_surface(
 }
 
 pub(crate) fn build_custom_surface(
-    metric: RiskMetric,
+    kind: SurfaceKind,
     x_label: &'static str,
     y_label: &'static str,
     z_label: &'static str,
@@ -353,7 +372,7 @@ pub(crate) fn build_custom_surface(
     }
 
     RiskSurface {
-        metric,
+        kind,
         x_label,
         y_label,
         z_label,

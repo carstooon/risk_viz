@@ -347,7 +347,7 @@ impl PdeVol<'_> {
     pub(crate) fn base_atm_vol(self) -> f64 {
         match self {
             Self::Flat(sigma) => sigma,
-            Self::Local { surface, .. } => surface.iv_surface().base_atm_vol(),
+            Self::Local { surface, .. } => surface.iv_surface().base_atm_vol_raw(),
         }
     }
 }

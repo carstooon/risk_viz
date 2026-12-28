@@ -9,7 +9,7 @@ use risk_core::{
     reference_local_vol_market, reference_market,
 };
 
-fn bench_pde_evaluation(c: &mut Criterion) {
+fn bench_pde_flat_vol(c: &mut Criterion) {
     let market = reference_market().unwrap();
     let interactive = PdeConfig::interactive();
     let accurate = PdeConfig::accurate();
@@ -96,12 +96,25 @@ fn bench_pde_evaluation(c: &mut Criterion) {
             .unwrap()
         });
     });
+}
 
-    // M4 Dupire Local Volatility benchmarks
+fn bench_pde_local_vol(c: &mut Criterion) {
+    let interactive = PdeConfig::interactive();
     let lv_market = reference_local_vol_market().unwrap();
     let cfg_lv = interactive.with_sticky_rule(VolStickyRule::StickyLocalVol);
     let cfg_sd = interactive.with_sticky_rule(VolStickyRule::StickyDelta);
     let lv_pf = reference_exotic_issuer_portfolio(&lv_market, cfg_lv).unwrap();
+
+    let spot_vs_time = SurfaceAxes::SpotVsTime {
+        spot: PositiveAxis::new(70.0, 130.0, 100).unwrap(),
+        time_advance: NonNegativeAxis::new(0.0, 0.95, 100).unwrap(),
+        vol: lv_market.flat_vol,
+    };
+    let spot_vs_vol = SurfaceAxes::SpotVsVol {
+        spot: PositiveAxis::new(70.0, 130.0, 100).unwrap(),
+        vol: PositiveAxis::new(0.08, 0.45, 100).unwrap(),
+        time_advance: TimeAdvance::ZERO,
+    };
 
     c.bench_function("pde_local_vol_single_point_exotic_sticky_local", |b| {
         b.iter(|| {
@@ -195,5 +208,5 @@ fn bench_pde_evaluation(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, bench_pde_evaluation);
+criterion_group!(benches, bench_pde_flat_vol, bench_pde_local_vol);
 criterion_main!(benches);
