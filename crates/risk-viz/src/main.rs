@@ -4,6 +4,7 @@ mod app;
 mod camera;
 mod colormap;
 mod mesh;
+mod methodology;
 mod overlay;
 mod portfolio_manager;
 mod renderer;

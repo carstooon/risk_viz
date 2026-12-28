@@ -15,6 +15,7 @@ use risk_core::{
 
 use crate::camera::OrbitCamera;
 use crate::mesh::{DisplayScale, MeshOptions, SurfaceMesh, build_surface_mesh};
+use crate::methodology::{MethodologyContext, draw_methodology_tab};
 use crate::overlay::{
     AxisMode, OverlayContext, draw_3d_axis_labels, draw_colorbar, draw_start_point_marker,
     draw_viewport_overlay,
@@ -22,16 +23,24 @@ use crate::overlay::{
 use crate::portfolio_manager::{PortfolioManager, PortfolioPreset};
 use crate::renderer::{CameraUniform, SurfacePaintCallback};
 
+/// Active tab in the left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SidePanelTab {
+    #[default]
+    Controls,
+    Methodology,
+}
+
 /// UI engine selection (`PDE` supports all M3 exotics & exact cash dividends).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EngineChoice {
+pub(crate) enum EngineChoice {
     Pde,
     Analytic,
 }
 
 /// PDE grid resolution preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PdeQuality {
+pub(crate) enum PdeQuality {
     Interactive,
     Accurate,
 }
@@ -45,14 +54,14 @@ enum DividendTailMode {
 
 /// Volatility model toggle (`Flat Vol` vs. `Dupire Local Vol`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VolModelChoice {
+pub(crate) enum VolModelChoice {
     Flat,
     DupireLocalVol,
 }
 
 /// Selectable 3D surface displayed in the central viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SurfaceViewMode {
+pub(crate) enum SurfaceViewMode {
     PortfolioRisk,
     ImpliedVol,
     LocalVol,
@@ -209,6 +218,7 @@ pub struct RiskVizApp {
     start_greeks: Greeks,
     compute: ComputeParams,
     display: DisplayOptions,
+    active_tab: SidePanelTab,
     playing_time: bool,
     time_play_speed: f64,
     camera: OrbitCamera,
@@ -274,6 +284,7 @@ impl RiskVizApp {
             start_greeks,
             compute,
             display,
+            active_tab: SidePanelTab::Controls,
             playing_time: false,
             time_play_speed: 0.20,
             camera: OrbitCamera::default(),
@@ -383,6 +394,34 @@ impl RiskVizApp {
         self.mesh_gen = self.mesh_gen.saturating_add(1);
     }
 
+    fn methodology_context(&self) -> MethodologyContext<'_> {
+        MethodologyContext {
+            engine: self.compute.engine,
+            effective_use_pde: self.effective_use_pde(),
+            forced_by_exotics: self.portfolio_manager.has_exotics(),
+            pde_quality: self.compute.pde_quality,
+            pde_config: self.compute.pde_config(),
+            vol_model: self.compute.vol_model,
+            view_mode: self.compute.view_mode,
+            sticky_rule: self.compute.sticky_rule,
+            ssvi_term_structure: self.compute.ssvi_term_structure,
+            ssvi_atm_vol_pct: self.compute.ssvi_atm_vol_pct,
+            ssvi_rho: self.compute.ssvi_rho,
+            ssvi_eta: self.compute.ssvi_eta,
+            ssvi_gamma: self.compute.ssvi_gamma,
+            fixed_vol_pct: self.compute.fixed_vol_pct,
+            metric: self.compute.metric,
+            axis_mode: self.compute.overlay_axis_mode(),
+            time_advance: self.compute.time_advance,
+            rate_shift_bps: self.compute.rate_shift_bps,
+            grid_steps: self.compute.grid_steps,
+            spot_ref: self.effective_market.spot.value(),
+            dividends: &self.effective_market.dividends,
+            lv_diag: self.last_lv_diag,
+            instrument_count: self.portfolio.len(),
+        }
+    }
+
     fn draw_side_panel(&mut self, ui: &mut egui::Ui) {
         let prev_compute = self.compute;
         let prev_mesh_options = self.display.mesh_options;
@@ -401,38 +440,55 @@ impl RiskVizApp {
                     .small()
                     .color(Color32::from_gray(160)),
             );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.active_tab, SidePanelTab::Controls, "Controls");
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    SidePanelTab::Methodology,
+                    "Methodology",
+                );
+            });
             ui.separator();
 
-            self.draw_engine_controls(ui);
-            ui.add_space(6.0);
-            ui.separator();
+            match self.active_tab {
+                SidePanelTab::Controls => {
+                    self.draw_engine_controls(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
 
-            self.draw_vol_model_controls(ui);
-            ui.add_space(6.0);
-            ui.separator();
+                    self.draw_vol_model_controls(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
 
-            self.draw_metric_controls(ui);
-            ui.add_space(8.0);
-            ui.separator();
+                    self.draw_metric_controls(ui);
+                    ui.add_space(8.0);
+                    ui.separator();
 
-            self.draw_scenario_controls(ui);
-            ui.add_space(6.0);
-            ui.separator();
+                    self.draw_scenario_controls(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
 
-            self.draw_dividend_controls(ui);
-            ui.add_space(6.0);
-            ui.separator();
+                    self.draw_dividend_controls(ui);
+                    ui.add_space(6.0);
+                    ui.separator();
 
-            self.draw_display_controls(ui);
+                    self.draw_display_controls(ui);
 
-            if let Some(err) = &self.last_error {
-                ui.add_space(6.0);
-                ui.colored_label(Color32::from_rgb(240, 90, 90), format!("Error: {err}"));
+                    if let Some(err) = &self.last_error {
+                        ui.add_space(6.0);
+                        ui.colored_label(Color32::from_rgb(240, 90, 90), format!("Error: {err}"));
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    self.draw_portfolio_panel_summary(ui);
+                }
+                SidePanelTab::Methodology => {
+                    let ctx = self.methodology_context();
+                    draw_methodology_tab(ui, &ctx);
+                }
             }
-
-            ui.add_space(10.0);
-            ui.separator();
-            self.draw_portfolio_panel_summary(ui);
         });
 
         if self.compute != prev_compute {
