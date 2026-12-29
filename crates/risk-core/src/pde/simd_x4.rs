@@ -21,7 +21,10 @@ use crate::{
     },
     vol::{
         implied::{ImpliedVolSurface, THETA_FLOOR},
-        local_vol::{FrozenLocalVolGeom, LocalVolSurface, SharedAnchorGeom, StepDiffusionViewX4},
+        local_vol::{
+            FrozenLocalVolGeom, LocalVolSurface, SharedAnchorGeom, SharedJetStepViewX4,
+            StepDiffusionViewX4,
+        },
     },
 };
 
@@ -327,28 +330,6 @@ fn assemble_tridiag_step_x4<S: Simd>(
     let drift_rate = rates.drift_rate;
     let n = grid.len();
 
-    // Left boundary (i = 0)
-    ws.lower[0] = [0.0; 4];
-    ws.upper[0] = [0.0; 4];
-    match problem.left_bc {
-        BoundaryCondition::DirichletRebate { rebate, timing } => {
-            ws.diag[0] = [1.0; 4];
-            let reb = eval_rebate_pv(
-                rebate,
-                timing,
-                t_low,
-                problem.maturity,
-                market.discount_curve,
-            );
-            ws.rhs[0] = [reb; 4];
-        }
-        BoundaryCondition::AbsorbingZero | BoundaryCondition::LinearityFarField => {
-            ws.diag[0] = [1.0 + t_dt * r_bar; 4];
-            let c = 1.0 - omt_dt * r_bar;
-            ws.rhs[0] = (f64x4::simd_from(simd, ws.v_curr[0]) * c).into();
-        }
-    }
-
     let step_consts = StepConsts {
         r_bar,
         drift_rate,
@@ -356,6 +337,8 @@ fn assemble_tridiag_step_x4<S: Simd>(
         omt_dt,
         is_implicit_euler: omt_dt == 0.0,
     };
+
+    assemble_boundaries_x4(simd, problem, grid, market, t_low, step_consts, ws);
 
     // Interior nodes (i = 1..n-1)
     match vol_src {
@@ -380,6 +363,46 @@ fn assemble_tridiag_step_x4<S: Simd>(
         } => {
             let view = geom.step_diffusion_view_x4(step_idx, y_dupire, ivs);
             assemble_interior_local_x4(simd, &view, step_consts, grid, ws);
+        }
+    }
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn assemble_boundaries_x4<S: Simd>(
+    simd: S,
+    problem: &PdeProblem<'_>,
+    grid: &SpatialGrid,
+    market: PdeMarket<'_>,
+    t_low: f64,
+    sc: StepConsts,
+    ws: &mut PdeWorkspaceX4,
+) {
+    let n = grid.len();
+    let r_bar = sc.r_bar;
+    let drift_rate = sc.drift_rate;
+    let t_dt = sc.t_dt;
+    let omt_dt = sc.omt_dt;
+
+    // Left boundary (i = 0)
+    ws.lower[0] = [0.0; 4];
+    ws.upper[0] = [0.0; 4];
+    match problem.left_bc {
+        BoundaryCondition::DirichletRebate { rebate, timing } => {
+            ws.diag[0] = [1.0; 4];
+            let reb = eval_rebate_pv(
+                rebate,
+                timing,
+                t_low,
+                problem.maturity,
+                market.discount_curve,
+            );
+            ws.rhs[0] = [reb; 4];
+        }
+        BoundaryCondition::AbsorbingZero | BoundaryCondition::LinearityFarField => {
+            ws.diag[0] = [1.0 + t_dt * r_bar; 4];
+            let c = 1.0 - omt_dt * r_bar;
+            ws.rhs[0] = (f64x4::simd_from(simd, ws.v_curr[0]) * c).into();
         }
     }
 
@@ -556,13 +579,17 @@ fn eval_ssvi_diffusion_node_x4<S: Simd>(
     let z = p + c.rho_v;
     let r = z.mul_add(z, c.one_m_rho2_v).sqrt();
     let rp = c.rho_v * p;
-    let r_plus_rp = if c.rho * ys >= 0.0 {
-        r + rp
+    // Montgomery batching in the negative wing replaces two divisions (`1/r` and `1/(r - rp)`)
+    // with one division `1 / (r * (r - rp))` while keeping cancellation-free accuracy for |rho| < 1.
+    let (r_plus_rp, inv_r) = if c.rho * ys >= 0.0 {
+        (r + rp, c.one_v / r)
     } else {
-        (p * p).mul_add(c.one_m_rho2_v, c.two_v.mul_add(rp, c.one_v)) / (r - rp)
+        let r_minus_rp = r - rp;
+        let inv_prod = c.one_v / (r * r_minus_rp);
+        let r_plus = (p * p).mul_add(c.one_m_rho2_v, c.two_v.mul_add(rp, c.one_v)) * (r * inv_prod);
+        (r_plus, r_minus_rp * inv_prod)
     };
     let w = (c.half_theta * (c.one_v + r_plus_rp)).max(c.theta_floor_v);
-    let inv_r = c.one_v / r;
     let z_over_r = z * inv_r;
     let rho_plus_zor = c.rho_v + z_over_r;
     let dw_dy = c.half_theta_phi * rho_plus_zor;
@@ -571,16 +598,452 @@ fn eval_ssvi_diffusion_node_x4<S: Simd>(
     let dw_dt =
         c.half_theta_prime * (c.one_v + (c.one_v + rp) * inv_r + c.lambda_v * p * rho_plus_zor);
 
-    let inv_w = c.one_v / w;
+    // Exact w^2-scaled butterfly denominator eliminates `1 / w` without changing clamping
+    // (w >= THETA_FLOOR = 1e-12 > 0 => w^2 >= 1e-24 > 0).
+    let w2 = w * w;
     let neg_half_yd = f64x4::splat(simd, -0.5 * yd);
-    let term1 = (neg_half_yd * dw_dy).mul_add(inv_w, c.one_v);
-    let g = (c.quarter_v * dw_dy * dw_dy).mul_add(
-        -(inv_w + c.quarter_v),
-        term1.mul_add(term1, c.half_v * d2w_dy2),
+    let w_term1 = neg_half_yd.mul_add(dw_dy, w);
+    let dw_dy_sq = dw_dy * dw_dy;
+    let w_plus_q_w2 = c.quarter_v.mul_add(w2, w);
+    let g_w2 = (c.quarter_v * dw_dy_sq).mul_add(
+        -w_plus_q_w2,
+        w_term1.mul_add(w_term1, c.half_v * w2 * d2w_dy2),
     );
-    let pure_var =
-        (dw_dt.max(c.zero_v) / g.max(c.denom_floor_v)).clamp(c.min_lv_sq_v, c.max_lv_sq_v);
+    let pure_var = ((w2 * dw_dt.max(c.zero_v)) / g_w2.max(w2 * c.denom_floor_v))
+        .clamp(c.min_lv_sq_v, c.max_lv_sq_v);
     pure_var * h
+}
+
+/// Reusable per-worker scratch buffers for solving multiple `StickyStrike` anchors simultaneously
+/// while sharing a single L1d-resident SSVI-jet evaluation per `(step, vol_chunk4)`.
+#[derive(Debug, Clone, Default)]
+pub(super) struct StickyStrikeAnchorWorkspaceX4 {
+    jet_c_lin: Vec<[f64; 4]>,
+    jet_c_const: Vec<[f64; 4]>,
+    jet_dw_dt_pos: Vec<[f64; 4]>,
+    v_curr_anchors: Vec<Vec<[f64; 4]>>,
+    delta_prev_anchors: Vec<[Vec<f64>; 4]>,
+    pub(super) base: PdeWorkspaceX4,
+}
+
+impl StickyStrikeAnchorWorkspaceX4 {
+    fn ensure_dims(&mut self, m_anchors: usize, n: usize, track_charm: bool) {
+        let n_int = n.saturating_sub(2);
+        if self.jet_c_lin.len() < n_int {
+            self.jet_c_lin.resize(n_int, [0.0; 4]);
+            self.jet_c_const.resize(n_int, [0.0; 4]);
+            self.jet_dw_dt_pos.resize(n_int, [0.0; 4]);
+        }
+        if self.v_curr_anchors.len() < m_anchors {
+            self.v_curr_anchors.resize_with(m_anchors, Vec::new);
+        }
+        for v in &mut self.v_curr_anchors[..m_anchors] {
+            if v.len() < n {
+                v.resize(n, [0.0; 4]);
+            }
+        }
+        if track_charm {
+            if self.delta_prev_anchors.len() < m_anchors {
+                self.delta_prev_anchors
+                    .resize_with(m_anchors, || std::array::from_fn(|_| Vec::new()));
+            }
+            for lanes in &mut self.delta_prev_anchors[..m_anchors] {
+                for dp in lanes {
+                    if dp.len() < n {
+                        dp.resize(n, 0.0);
+                    }
+                }
+            }
+        }
+        self.base.ensure_len(n);
+    }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn eval_shared_ssvi_jet_step_x4<S: Simd>(
+    simd: S,
+    view: &SharedJetStepViewX4<'_>,
+    c_lin_out: &mut [[f64; 4]],
+    c_const_out: &mut [[f64; 4]],
+    dw_dt_pos_out: &mut [[f64; 4]],
+) {
+    let n_int = view.half_x_sq.len();
+    let zero_v = f64x4::splat(simd, 0.0);
+    let one_v = f64x4::splat(simd, 1.0);
+    let two_v = f64x4::splat(simd, 2.0);
+    let half_v = f64x4::splat(simd, 0.5);
+    let quarter_v = f64x4::splat(simd, 0.25);
+    let theta_floor_v = f64x4::splat(simd, THETA_FLOOR);
+
+    let rho = view.rho;
+    let one_m_rho2 = 1.0 - rho * rho;
+    let rho_v = f64x4::splat(simd, rho);
+    let one_m_rho2_v = f64x4::splat(simd, one_m_rho2);
+
+    let theta_v = f64x4::simd_from(simd, view.theta);
+    let half_theta = theta_v * half_v;
+    let phi_v = f64x4::simd_from(simd, view.phi);
+    let half_theta_phi = half_theta * phi_v;
+    let half_theta_phi2_omr2 = half_theta_phi * phi_v * one_m_rho2_v;
+    let half_theta_prime = f64x4::simd_from(simd, view.theta_prime) * half_v;
+    let lambda_v = f64x4::simd_from(simd, view.lambda);
+
+    for j in 0..n_int {
+        if view.half_x_sq[j] == 0.0 {
+            c_lin_out[j] = [0.0; 4];
+            c_const_out[j] = [1.0; 4];
+            dw_dt_pos_out[j] = [0.0; 4];
+            continue;
+        }
+        let ys = view.y_ssvi[j];
+        let p = phi_v * ys;
+        let z = p + rho_v;
+        let r = z.mul_add(z, one_m_rho2_v).sqrt();
+        let rp = rho_v * p;
+        let (r_plus_rp, inv_r) = if rho * ys >= 0.0 {
+            (r + rp, one_v / r)
+        } else {
+            let r_minus_rp = r - rp;
+            let inv_prod = one_v / (r * r_minus_rp);
+            let r_plus = (p * p).mul_add(one_m_rho2_v, two_v.mul_add(rp, one_v)) * (r * inv_prod);
+            (r_plus, r_minus_rp * inv_prod)
+        };
+        let w = (half_theta * (one_v + r_plus_rp)).max(theta_floor_v);
+        let z_over_r = z * inv_r;
+        let rho_plus_zor = rho_v + z_over_r;
+        let dw_dy = half_theta_phi * rho_plus_zor;
+        let inv_r2 = inv_r * inv_r;
+        let d2w_dy2 = half_theta_phi2_omr2 * inv_r2 * inv_r;
+        let dw_dt = half_theta_prime * (one_v + (one_v + rp) * inv_r + lambda_v * p * rho_plus_zor);
+
+        let inv_w = one_v / w;
+        let c_lin = (-half_v * dw_dy) * inv_w;
+        let c_const = (quarter_v * dw_dy * dw_dy).mul_add(-(inv_w + quarter_v), half_v * d2w_dy2);
+        c_lin_out[j] = c_lin.into();
+        c_const_out[j] = c_const.into();
+        dw_dt_pos_out[j] = dw_dt.max(zero_v).into();
+    }
+}
+
+#[allow(clippy::inline_always, clippy::too_many_arguments)]
+#[inline(always)]
+fn assemble_tridiag_step_from_jet_x4<S: Simd>(
+    simd: S,
+    problem: &PdeProblem<'_>,
+    grid: &SpatialGrid,
+    market: PdeMarket<'_>,
+    step: TimeStep,
+    rates: StepRates,
+    view: &SharedJetStepViewX4<'_>,
+    y_dupire_step: &[f64],
+    c_lin_slice: &[[f64; 4]],
+    c_const_slice: &[[f64; 4]],
+    dw_dt_pos_slice: &[[f64; 4]],
+    ws: &mut PdeWorkspaceX4,
+) {
+    let t_low = step.t_low;
+    let dt = step.t_high - t_low;
+    let theta = step.theta;
+    let one_minus_theta = 1.0 - theta;
+    let sc = StepConsts {
+        r_bar: rates.r_bar,
+        drift_rate: rates.drift_rate,
+        t_dt: theta * dt,
+        omt_dt: one_minus_theta * dt,
+        is_implicit_euler: one_minus_theta * dt == 0.0,
+    };
+
+    assemble_boundaries_x4(simd, problem, grid, market, t_low, sc, ws);
+
+    let n_int = view.half_x_sq.len();
+    let zero_v = f64x4::splat(simd, 0.0);
+    let one_v = f64x4::splat(simd, 1.0);
+    let denom_floor_v = f64x4::splat(simd, view.denom_floor);
+    let min_lv_sq_v = f64x4::splat(simd, view.min_lv_sq);
+    let max_lv_sq_v = f64x4::splat(simd, view.max_lv_sq);
+
+    for j in 0..n_int {
+        let h = view.half_x_sq[j];
+        let a = if h == 0.0 {
+            zero_v
+        } else {
+            let c_lin = f64x4::simd_from(simd, c_lin_slice[j]);
+            let c_const = f64x4::simd_from(simd, c_const_slice[j]);
+            let dw_dt_pos = f64x4::simd_from(simd, dw_dt_pos_slice[j]);
+            let term1 = c_lin.mul_add(f64x4::splat(simd, y_dupire_step[j]), one_v);
+            let g = term1.mul_add(term1, c_const);
+            (dw_dt_pos / g.max(denom_floor_v)).clamp(min_lv_sq_v, max_lv_sq_v) * h
+        };
+        fill_interior_node_x4(simd, j + 1, a, sc, grid, ws);
+    }
+}
+
+/// Dispatches [`solve_problem_sticky_strike_anchors_x4`] under the cached CPU SIMD `level`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn solve_problem_sticky_strike_anchors_x4_dispatched(
+    level: Level,
+    problem: &PdeProblem<'_>,
+    plan: &FrozenPdePlan,
+    market: PdeMarket<'_>,
+    step_rates: &[StepRates],
+    geom: &SharedAnchorGeom,
+    anchor_y_dupires: &[&[f64]],
+    anchor_lvs: &[LocalVolSurface],
+    ivs: [&ImpliedVolSurface; 4],
+    query_spots: &[f64],
+    snapshot_times: &[f64],
+    mask: SnapshotMask,
+    ws: &mut StickyStrikeAnchorWorkspaceX4,
+    outs: &mut [[PdeSnapshotSet; 4]],
+) -> Result<(), DomainError> {
+    dispatch!(level, simd => solve_problem_sticky_strike_anchors_x4(
+        simd,
+        problem,
+        plan,
+        market,
+        step_rates,
+        geom,
+        anchor_y_dupires,
+        anchor_lvs,
+        ivs,
+        query_spots,
+        snapshot_times,
+        mask,
+        ws,
+        outs,
+    ))
+}
+
+#[allow(
+    clippy::inline_always,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+#[inline(always)]
+fn solve_problem_sticky_strike_anchors_x4<S: Simd>(
+    simd: S,
+    problem: &PdeProblem<'_>,
+    plan: &FrozenPdePlan,
+    market: PdeMarket<'_>,
+    step_rates: &[StepRates],
+    geom: &SharedAnchorGeom,
+    anchor_y_dupires: &[&[f64]],
+    anchor_lvs: &[LocalVolSurface],
+    ivs: [&ImpliedVolSurface; 4],
+    query_spots: &[f64],
+    snapshot_times: &[f64],
+    mask: SnapshotMask,
+    ws: &mut StickyStrikeAnchorWorkspaceX4,
+    outs: &mut [[PdeSnapshotSet; 4]],
+) -> Result<(), DomainError> {
+    let m_anchors = anchor_lvs.len();
+    if anchor_y_dupires.len() != m_anchors || outs.len() != m_anchors {
+        return Err(DomainError::PdeFailure {
+            reason: "sticky-strike shared-jet anchor slice length mismatch",
+        });
+    }
+    if m_anchors == 0 {
+        return Ok(());
+    }
+
+    let grid = &plan.grid;
+    let tg = &plan.time_grid;
+    let n = grid.len();
+    let n_int = geom.n_int();
+    let n_spots = query_spots.len();
+    let n_snaps = snapshot_times.len();
+    let track_charm = mask.has_charm();
+
+    for anchor_outs in outs.iter_mut() {
+        for out in anchor_outs.iter_mut() {
+            if out.n_spots != n_spots || out.n_snaps != n_snaps {
+                *out = PdeSnapshotSet::zeros(n_spots, n_snaps);
+            } else {
+                out.zero_out();
+            }
+        }
+    }
+
+    ws.ensure_dims(m_anchors, n, track_charm);
+
+    // Initialize terminal state once in scalar workspace, then splat into every anchor.
+    for i in 0..n {
+        ws.base.scalar.v_curr[i] = problem
+            .payoff
+            .cell_average(grid.cell_left[i], grid.cell_right[i]);
+    }
+    apply_dirichlet_endpoints(
+        problem.left_bc,
+        problem.right_bc,
+        problem.maturity,
+        problem.maturity,
+        market.discount_curve,
+        &mut ws.base.scalar.v_curr[..n],
+    );
+    if let Some(mat_knot) = tg.maturity_knot() {
+        if mat_knot.is_discrete_barrier
+            && let Some(bar) = problem.barrier
+            && !bar.is_continuous
+        {
+            let reb_pv = bar.rebate_pv(problem.maturity, problem.maturity, market.discount_curve);
+            apply_discrete_barrier_projection(grid, bar, reb_pv, &mut ws.base.scalar.v_curr[..n]);
+        }
+        if !mat_knot.snapshot_indices.is_empty() {
+            for (a, anchor_outs) in outs.iter_mut().enumerate() {
+                for (lane, out) in anchor_outs.iter_mut().enumerate() {
+                    let snap_vol = SnapshotVol::ShiftedLocal {
+                        base: &anchor_lvs[a],
+                        iv: ivs[lane],
+                    };
+                    for &snap_idx in &mat_knot.snapshot_indices {
+                        record_snapshot(
+                            problem,
+                            grid,
+                            market,
+                            snap_vol,
+                            SnapshotMeta {
+                                t_snap: problem.maturity,
+                                prev_time: None,
+                                snap_idx,
+                                mask,
+                            },
+                            query_spots,
+                            &plan.query_interp,
+                            &mut ws.base.scalar,
+                            out,
+                        );
+                    }
+                }
+            }
+        }
+    }
+    for a in 0..m_anchors {
+        for i in 0..n {
+            ws.v_curr_anchors[a][i] = [ws.base.scalar.v_curr[i]; 4];
+        }
+    }
+
+    let mut has_prev = false;
+    let mut t_prev = problem.maturity;
+
+    for (step_idx, step) in tg.steps.iter().enumerate() {
+        let dt = step.t_high - step.t_low;
+        if dt <= 0.0 {
+            continue;
+        }
+        let view = geom.step_shared_jet_view_x4(step_idx, ivs);
+        eval_shared_ssvi_jet_step_x4(
+            simd,
+            &view,
+            &mut ws.jet_c_lin[..n_int],
+            &mut ws.jet_c_const[..n_int],
+            &mut ws.jet_dw_dt_pos[..n_int],
+        );
+
+        let need_charm_prev = track_charm
+            && step
+                .end_knot
+                .is_some_and(|ki| !tg.knots[ki].snapshot_indices.is_empty());
+        if need_charm_prev {
+            has_prev = true;
+            t_prev = step.t_high;
+        }
+        let row_start = step_idx * n_int;
+        let row_end = row_start + n_int;
+        let mut step_jumped = false;
+
+        for a in 0..m_anchors {
+            std::mem::swap(&mut ws.base.v_curr, &mut ws.v_curr_anchors[a]);
+            assemble_tridiag_step_from_jet_x4(
+                simd,
+                problem,
+                grid,
+                market,
+                *step,
+                step_rates[step_idx],
+                &view,
+                &anchor_y_dupires[a][row_start..row_end],
+                &ws.jet_c_lin[..n_int],
+                &ws.jet_c_const[..n_int],
+                &ws.jet_dw_dt_pos[..n_int],
+                &mut ws.base,
+            );
+
+            if need_charm_prev {
+                for (lane, dp) in ws.delta_prev_anchors[a].iter_mut().enumerate() {
+                    for i in 0..n {
+                        ws.base.scalar.v_curr[i] = ws.base.v_curr[i][lane];
+                    }
+                    grid.compute_delta(&ws.base.scalar.v_curr[..n], &mut dp[..n]);
+                }
+            }
+
+            solve_tridiagonal_x4(
+                simd,
+                &ws.base.lower[..n],
+                &ws.base.diag[..n],
+                &ws.base.upper[..n],
+                &ws.base.rhs[..n],
+                &mut ws.base.v_next[..n],
+                &mut ws.base.thomas,
+            )?;
+            std::mem::swap(&mut ws.base.v_curr, &mut ws.base.v_next);
+
+            if let Some(knot_idx) = step.end_knot {
+                let knot = &tg.knots[knot_idx];
+                let jumped = apply_knot_events_x4(problem, grid, knot, market, &mut ws.base);
+                step_jumped = jumped;
+                if !knot.snapshot_indices.is_empty() {
+                    let prev_time =
+                        if track_charm && has_prev && !jumped && (t_prev - knot.time) > TIME_TOL {
+                            Some(t_prev)
+                        } else {
+                            None
+                        };
+                    for (lane, out) in outs[a].iter_mut().enumerate() {
+                        for i in 0..n {
+                            ws.base.scalar.v_curr[i] = ws.base.v_curr[i][lane];
+                        }
+                        if prev_time.is_some() {
+                            ws.base.scalar.delta_prev[..n]
+                                .copy_from_slice(&ws.delta_prev_anchors[a][lane][..n]);
+                        }
+                        let snap_vol = SnapshotVol::ShiftedLocal {
+                            base: &anchor_lvs[a],
+                            iv: ivs[lane],
+                        };
+                        for &snap_idx in &knot.snapshot_indices {
+                            record_snapshot(
+                                problem,
+                                grid,
+                                market,
+                                snap_vol,
+                                SnapshotMeta {
+                                    t_snap: knot.time,
+                                    prev_time,
+                                    snap_idx,
+                                    mask,
+                                },
+                                query_spots,
+                                &plan.query_interp,
+                                &mut ws.base.scalar,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+
+            std::mem::swap(&mut ws.base.v_curr, &mut ws.v_curr_anchors[a]);
+        }
+
+        if step_jumped {
+            has_prev = false;
+        }
+    }
+
+    Ok(())
 }
 
 #[allow(clippy::inline_always)]
@@ -1129,5 +1592,252 @@ mod tests {
             &snaps,
             cfg_floor,
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sticky_strike_shared_jet_x4_matches_scalar_across_anchors() {
+        let spot = Spot::new(100.0).unwrap();
+        let strike = 100.0;
+        let mat = 1.0;
+        let discount = YieldCurve::from_zero_rates(&[(0.5, 0.04), (2.0, 0.03)]).unwrap();
+        let borrow = YieldCurve::flat(Rate::new(0.01).unwrap());
+        let divs = DividendSchedule::new(vec![
+            CashDividend::new(0.25, 2.0).unwrap(),
+            CashDividend::new(0.75, 2.5).unwrap(),
+        ])
+        .unwrap();
+        let flat_vol = Volatility::new(0.25).unwrap();
+        let iv_smile = ImpliedVolSurface::reference_equity_smile(flat_vol).unwrap();
+        let mkt_base = MarketData {
+            spot,
+            discount_curve: discount.clone(),
+            borrow_curve: borrow.clone(),
+            dividends: divs.clone(),
+            flat_vol,
+            vol_surface: Some(iv_smile.clone()),
+        };
+        let lv_base = LocalVolSurface::from_market(
+            iv_smile,
+            &mkt_base,
+            VolStickyRule::StickyStrike,
+            LocalVolConfig::DEFAULT,
+        )
+        .unwrap();
+        let anchor_spots = [70.0, 80.0, 90.0, 100.0, 110.0, 120.0, 130.0];
+        let anchor_lvs: Vec<LocalVolSurface> = anchor_spots
+            .iter()
+            .map(|&a| lv_base.reanchor(Spot::new(a).unwrap()).unwrap())
+            .collect();
+        let query_spots = [72.0, 88.5, 100.0, 114.3, 132.0];
+        let snaps = [0.0, 0.4, 1.0];
+        let vols = [0.12, 0.22, 0.35, 0.55];
+        let shifted_ivs = precompute_shifted_ivs(&lv_base, &vols);
+        let iv_refs = [
+            &shifted_ivs[0],
+            &shifted_ivs[1],
+            &shifted_ivs[2],
+            &shifted_ivs[3],
+        ];
+
+        let p_vanilla = plain_problem(TerminalPayoff::Vanilla(OptionType::Call, strike), mat);
+        let p_digital = plain_problem(TerminalPayoff::Digital(OptionType::Put, strike), mat);
+        let dao = BarrierOption::new(
+            OptionType::Put,
+            BarrierKind::DownAndOut,
+            Strike::new(strike).unwrap(),
+            BarrierLevel::new(80.0).unwrap(),
+            TimeToMaturity::new(mat).unwrap(),
+            BarrierMonitoring::Continuous,
+            NonNegativeF64::new(3.0, "rebate").unwrap(),
+            RebateTiming::AtHit,
+        )
+        .unwrap();
+        let BarrierProblems::KnockOut(p_dao) = barrier_problems(&dao) else {
+            panic!("expected knock-out");
+        };
+        let uao = BarrierOption::new(
+            OptionType::Call,
+            BarrierKind::UpAndOut,
+            Strike::new(98.0).unwrap(),
+            BarrierLevel::new(118.0).unwrap(),
+            TimeToMaturity::new(0.5).unwrap(),
+            BarrierMonitoring::Continuous,
+            NonNegativeF64::ZERO,
+            RebateTiming::AtExpiry,
+        )
+        .unwrap();
+        let BarrierProblems::KnockOut(p_uao) = barrier_problems(&uao) else {
+            panic!("expected knock-out");
+        };
+        let disc = BarrierOption::new(
+            OptionType::Put,
+            BarrierKind::UpAndOut,
+            Strike::new(strike).unwrap(),
+            BarrierLevel::new(120.0).unwrap(),
+            TimeToMaturity::new(mat).unwrap(),
+            BarrierMonitoring::Discrete(ObservationSchedule::new(vec![0.3, 0.6, 1.0]).unwrap()),
+            NonNegativeF64::new(2.0, "rebate").unwrap(),
+            RebateTiming::AtExpiry,
+        )
+        .unwrap();
+        let BarrierProblems::KnockOut(p_disc) = barrier_problems(&disc) else {
+            panic!("expected knock-out");
+        };
+
+        let cases = [
+            (
+                "vanilla_floor",
+                &p_vanilla,
+                strike,
+                DividendPolicy::FlooredCash,
+            ),
+            (
+                "digital_floor",
+                &p_digital,
+                strike,
+                DividendPolicy::FlooredCash,
+            ),
+            (
+                "dao_athit_floor",
+                &p_dao,
+                strike,
+                DividendPolicy::FlooredCash,
+            ),
+            ("uao_cont_floor", &p_uao, 98.0, DividendPolicy::FlooredCash),
+            (
+                "disc_uao_prop",
+                &p_disc,
+                strike,
+                DividendPolicy::proportional_tail_default(),
+            ),
+        ];
+
+        for (label, problem, k, policy) in cases {
+            let cfg = PdeConfig::new(60, 30, 16, 4, 0.15, policy).unwrap();
+            let pde_mkt = PdeMarket {
+                vol: PdeVol::Local {
+                    surface: &lv_base,
+                    ref_vol: lv_base.representative_vol() + 0.30,
+                },
+                discount_curve: &discount,
+                borrow_curve: &borrow,
+                dividends: divs.as_slice(),
+                dividend_policy: policy,
+            };
+            let plan = build_plan(problem, k, pde_mkt, &query_spots, &snaps, cfg).unwrap();
+            let step_rates = precompute_step_rates(&plan, pde_mkt);
+            let step_mid_times: Vec<f64> = plan
+                .time_grid
+                .steps
+                .iter()
+                .map(|s| f64::midpoint(s.t_low, s.t_high))
+                .collect();
+            let shared_geom = lv_base.build_shared_anchor_geom(&plan.grid.nodes, &step_mid_times);
+            let anchor_y_dupires: Vec<Vec<f64>> = anchor_lvs
+                .iter()
+                .map(|lv_a| shared_geom.materialize_anchor_y_dupire(lv_a.scenario_spot().value()))
+                .collect();
+            let y_dup_refs: Vec<&[f64]> = anchor_y_dupires.iter().map(Vec::as_slice).collect();
+
+            let mut ws_scalar = PdeWorkspace::new();
+            let mut refs: Vec<[PdeSnapshotSet; 4]> = (0..anchor_lvs.len())
+                .map(|_| {
+                    std::array::from_fn(|_| PdeSnapshotSet::zeros(query_spots.len(), snaps.len()))
+                })
+                .collect();
+            for a in 0..anchor_lvs.len() {
+                for lane in 0..4 {
+                    let overrides = SolveOverrides {
+                        step_rates: Some(&step_rates),
+                        lv_cached: Some(CachedLocalVol {
+                            source: CachedLocalSource::MaterializedAnchor {
+                                geom: &shared_geom,
+                                y_dupire: y_dup_refs[a],
+                            },
+                            iv: iv_refs[lane],
+                            base: &anchor_lvs[a],
+                        }),
+                        mask: SnapshotMask::ALL,
+                    };
+                    solve_problem_with_plan_core(
+                        problem,
+                        &plan,
+                        pde_mkt,
+                        &query_spots,
+                        &snaps,
+                        overrides,
+                        &mut ws_scalar,
+                        &mut refs[a][lane],
+                    )
+                    .unwrap();
+                }
+            }
+
+            for level in [Level::new(), Level::baseline()] {
+                let mut ws_x4 = StickyStrikeAnchorWorkspaceX4::default();
+                let mut outs: Vec<[PdeSnapshotSet; 4]> = (0..anchor_lvs.len())
+                    .map(|_| {
+                        std::array::from_fn(|_| {
+                            PdeSnapshotSet::zeros(query_spots.len(), snaps.len())
+                        })
+                    })
+                    .collect();
+                solve_problem_sticky_strike_anchors_x4_dispatched(
+                    level,
+                    problem,
+                    &plan,
+                    pde_mkt,
+                    &step_rates,
+                    &shared_geom,
+                    &y_dup_refs,
+                    &anchor_lvs,
+                    iv_refs,
+                    &query_spots,
+                    &snaps,
+                    SnapshotMask::ALL,
+                    &mut ws_x4,
+                    &mut outs,
+                )
+                .unwrap();
+
+                for a in 0..anchor_lvs.len() {
+                    for lane in 0..4 {
+                        for idx in 0..refs[a][lane].pv.len() {
+                            assert_close(
+                                &format!("{label} a={a} lane={lane} pv[{idx}]"),
+                                outs[a][lane].pv[idx],
+                                refs[a][lane].pv[idx],
+                            );
+                            assert_close(
+                                &format!("{label} a={a} lane={lane} delta[{idx}]"),
+                                outs[a][lane].delta[idx],
+                                refs[a][lane].delta[idx],
+                            );
+                            assert_close(
+                                &format!("{label} a={a} lane={lane} gamma[{idx}]"),
+                                outs[a][lane].gamma[idx],
+                                refs[a][lane].gamma[idx],
+                            );
+                            // `theta` multiplies `gamma` by `0.5 * sigma_loc^2 * S^2` (up to ~2.4e4
+                            // at `max_local_vol = 2.5`), amplifying sub-1e-15 gamma ULPs to ~1e-11.
+                            let th_got = outs[a][lane].theta[idx];
+                            let th_ref = refs[a][lane].theta[idx];
+                            let th_tol = 2e-11_f64.max(1e-11 * th_ref.abs());
+                            assert!(
+                                (th_got - th_ref).abs() <= th_tol,
+                                "{label} a={a} lane={lane} theta[{idx}]: got={th_got}, ref={th_ref}, diff={}",
+                                (th_got - th_ref).abs()
+                            );
+                            assert_close(
+                                &format!("{label} a={a} lane={lane} charm[{idx}]"),
+                                outs[a][lane].charm[idx],
+                                refs[a][lane].charm[idx],
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

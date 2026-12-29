@@ -13,7 +13,7 @@ use crate::{
         make_pde_mkt, needs_sticky_anchor_chain_rule,
         solver::{
             MultiAnchorSweepSpec, MultiAnchorSweepTarget, VolSweepSpec, VolSweepTarget,
-            accumulate_instrument_vol_sweep_frozen, accumulate_instrument_vol_sweep_multi_anchor,
+            accumulate_instrument_vol_sweep_frozen, accumulate_portfolio_vol_sweep_multi_anchor,
             effective_vol_bump, precompute_shifted_ivs, solve_instrument_snapshots,
             solve_instrument_vol_bumps, solve_time_surface_sticky_anchors,
         },
@@ -182,6 +182,17 @@ fn eval_spot_vs_vol_sticky_anchors(
         .map(|&a| base_lv.reanchor(Spot::new(a)?))
         .collect::<Result<Vec<_>, _>>()?;
 
+    let live_items: Vec<(&Instrument, f64)> = ctx
+        .advanced
+        .iter()
+        .filter_map(|(adv, qty, _)| match adv {
+            AdvancedInstrument::Live(inst) => Some((inst, *qty)),
+            AdvancedInstrument::Expired
+            | AdvancedInstrument::CashAtExpiry { .. }
+            | AdvancedInstrument::RcBondOnly(_) => None,
+        })
+        .collect();
+
     let total_cells = nx * ny;
     // Flat grids with layout `[anchor_idx * total_cells + iy * nx + ix]`.
     let anchor_grids: Vec<Vec<f64>> = if !need_vol_fd {
@@ -211,11 +222,7 @@ fn eval_spot_vs_vol_sticky_anchors(
             metrics: needed,
             out_grids: &mut out_grids,
         };
-        for (adv, qty, _) in ctx.advanced {
-            if let AdvancedInstrument::Live(inst) = adv {
-                accumulate_instrument_vol_sweep_multi_anchor(inst, spec, *qty, &mut target)?;
-            }
-        }
+        accumulate_portfolio_vol_sweep_multi_anchor(&live_items, spec, &mut target)?;
         out_grids
     } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
         let mut ext_vols = Vec::with_capacity(ny + 2);
@@ -253,11 +260,7 @@ fn eval_spot_vs_vol_sticky_anchors(
             delta_grids: &mut delta_grids,
             mask,
         };
-        for (adv, qty, _) in ctx.advanced {
-            if let AdvancedInstrument::Live(inst) = adv {
-                accumulate_instrument_vol_sweep_multi_anchor(inst, spec, *qty, &mut target)?;
-            }
-        }
+        accumulate_portfolio_vol_sweep_multi_anchor(&live_items, spec, &mut target)?;
         let mut out_grids = vec![vec![0.0_f64; m_count * total_cells]; needed.len()];
         for (&metric, out_grid) in needed.iter().zip(out_grids.iter_mut()) {
             for a_idx in 0..m_count {

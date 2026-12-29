@@ -358,6 +358,22 @@ pub(crate) struct StepDiffusionViewX4<'a> {
     pub(crate) y_ssvi: Option<&'a [f64]>,
 }
 
+/// Borrows all step-constant parameters and anchor-independent `StickyStrike` geometry slices
+/// required to compute the shared 4-wide SSVI jet once across all anchors.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SharedJetStepViewX4<'a> {
+    pub(crate) rho: f64,
+    pub(crate) denom_floor: f64,
+    pub(crate) min_lv_sq: f64,
+    pub(crate) max_lv_sq: f64,
+    pub(crate) theta: [f64; 4],
+    pub(crate) theta_prime: [f64; 4],
+    pub(crate) phi: [f64; 4],
+    pub(crate) lambda: [f64; 4],
+    pub(crate) half_x_sq: &'a [f64],
+    pub(crate) y_ssvi: &'a [f64],
+}
+
 #[derive(Clone, Copy)]
 struct StepViewMeta {
     eta: f64,
@@ -370,13 +386,10 @@ struct StepViewMeta {
 }
 
 #[inline]
-fn build_step_view_x4<'a>(
+fn eval_step_iv_lanes(
     meta: StepViewMeta,
     ivs: [&ImpliedVolSurface; 4],
-    half_x_sq: &'a [f64],
-    y_dupire: &'a [f64],
-    y_ssvi: Option<&'a [f64]>,
-) -> StepDiffusionViewX4<'a> {
+) -> ([f64; 4], [f64; 4], [f64; 4], [f64; 4]) {
     let mut theta = [0.0; 4];
     let mut theta_prime = [0.0; 4];
     let mut phi = [0.0; 4];
@@ -391,6 +404,18 @@ fn build_step_view_x4<'a>(
             lambda[k] = (1.0 - meta.gamma) / (1.0 + th);
         }
     }
+    (theta, theta_prime, phi, lambda)
+}
+
+#[inline]
+fn build_step_view_x4<'a>(
+    meta: StepViewMeta,
+    ivs: [&ImpliedVolSurface; 4],
+    half_x_sq: &'a [f64],
+    y_dupire: &'a [f64],
+    y_ssvi: Option<&'a [f64]>,
+) -> StepDiffusionViewX4<'a> {
+    let (theta, theta_prime, phi, lambda) = eval_step_iv_lanes(meta, ivs);
     StepDiffusionViewX4 {
         eta: meta.eta,
         rho: meta.rho,
@@ -543,6 +568,48 @@ pub(crate) struct SharedAnchorGeom {
 }
 
 impl SharedAnchorGeom {
+    #[inline]
+    pub(crate) const fn eta(&self) -> f64 {
+        self.eta
+    }
+
+    #[inline]
+    pub(crate) const fn n_int(&self) -> usize {
+        self.n_int
+    }
+
+    #[inline]
+    pub(crate) fn step_shared_jet_view_x4<'a>(
+        &'a self,
+        step_idx: usize,
+        ivs: [&ImpliedVolSurface; 4],
+    ) -> SharedJetStepViewX4<'a> {
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let meta = StepViewMeta {
+            eta: self.eta,
+            rho: self.rho,
+            gamma: self.gamma,
+            denom_floor: self.denom_floor,
+            min_lv_sq: self.min_lv_sq,
+            max_lv_sq: self.max_lv_sq,
+            t_eff: self.step_t_eff[step_idx],
+        };
+        let (theta, theta_prime, phi, lambda) = eval_step_iv_lanes(meta, ivs);
+        SharedJetStepViewX4 {
+            rho: self.rho,
+            denom_floor: self.denom_floor,
+            min_lv_sq: self.min_lv_sq,
+            max_lv_sq: self.max_lv_sq,
+            theta,
+            theta_prime,
+            phi,
+            lambda,
+            half_x_sq: &self.half_x_sq[row_start..row_end],
+            y_ssvi: &self.y_ssvi_ref[row_start..row_end],
+        }
+    }
+
     /// Materializes `y_dupire = clamp(ln(x / G(t)) - ln(anchor - D_pv(0)), -y_clamp, y_clamp)`
     /// for all `(step, interior_node)` entries with zero `.ln()` calls in the inner loop.
     pub(crate) fn materialize_anchor_y_dupire(&self, anchor_spot: f64) -> Vec<f64> {
