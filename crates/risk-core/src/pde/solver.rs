@@ -17,12 +17,14 @@ use crate::{
     market::YieldCurve,
     pde::{
         config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
-        grid::{QuerySpotInterp, SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
+        grid::{
+            DividendJumpNode, QuerySpotInterp, SpatialGrid, TimeDiscretization, TimeGrid, TimeStep,
+        },
         simd_x4::{
             PdeWorkspaceX4, StepVolSourceX4, StickyStrikeAnchorWorkspaceX4,
             solve_problem_sticky_strike_anchors_x4_dispatched, solve_problem_x4_dispatched,
         },
-        tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
+        tridiag::{pchip_slopes_grid, solve_tridiagonal},
     },
     portfolio::{Greeks, RiskMetric},
     types::Spot,
@@ -258,6 +260,7 @@ pub(super) struct FrozenPdePlan {
     pub(super) grid: SpatialGrid,
     pub(super) time_grid: TimeGrid,
     pub(super) query_interp: Vec<QuerySpotInterp>,
+    pub(super) div_jumps: Vec<Option<Vec<DividendJumpNode>>>,
 }
 
 /// Output target for [`accumulate_instrument_vol_sweep_frozen`].
@@ -1521,10 +1524,37 @@ pub(super) fn build_plan(
     )?;
 
     let query_interp = grid.build_query_interp(query_spots);
+    let mut post_spots = Vec::new();
+    let mut knocked_flags = Vec::new();
+    let div_jumps: Vec<Option<Vec<DividendJumpNode>>> = time_grid
+        .knots
+        .iter()
+        .map(|knot| {
+            let div_amount = knot.dividend_amount?;
+            if div_amount <= 0.0 {
+                return None;
+            }
+            post_spots.clear();
+            knocked_flags.clear();
+            post_spots.reserve(grid.nodes.len());
+            knocked_flags.reserve(grid.nodes.len());
+            for &s in &grid.nodes {
+                let s_post = market.dividend_policy.post_dividend_spot(s, div_amount);
+                post_spots.push(s_post);
+                knocked_flags.push(
+                    problem
+                        .barrier
+                        .is_some_and(|bar| bar.is_continuous && bar.is_knocked(s_post)),
+                );
+            }
+            Some(grid.build_dividend_jump_nodes(&post_spots, &knocked_flags))
+        })
+        .collect();
     Ok(FrozenPdePlan {
         grid,
         time_grid,
         query_interp,
+        div_jumps,
     })
 }
 
@@ -1638,7 +1668,14 @@ pub(super) fn solve_problem_with_plan_core(
 
         if let Some(knot_idx) = step.end_knot {
             let knot = &tg.knots[knot_idx];
-            let jumped = apply_knot_events(problem, grid, knot, market, ws);
+            let jumped = apply_knot_events(
+                problem,
+                grid,
+                knot,
+                plan.div_jumps[knot_idx].as_deref(),
+                market,
+                ws,
+            );
             if !knot.snapshot_indices.is_empty() {
                 let prev_time =
                     if track_charm && has_prev && !jumped && (t_prev - knot.time) > TIME_TOL {
@@ -1873,6 +1910,7 @@ fn apply_knot_events(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     knot: &crate::pde::grid::TimeKnot,
+    div_jump: Option<&[DividendJumpNode]>,
     market: PdeMarket<'_>,
     ws: &mut PdeWorkspace,
 ) -> bool {
@@ -1888,25 +1926,17 @@ fn apply_knot_events(
         jumped = true;
     }
 
-    if let Some(div_amount) = knot.dividend_amount
-        && div_amount > 0.0
-    {
-        pchip_slopes(&grid.nodes[..n], &ws.v_curr[..n], &mut ws.slopes[..n]);
+    if let Some(jump_nodes) = div_jump {
+        pchip_slopes_grid(grid, &ws.v_curr[..n], &mut ws.slopes[..n]);
         let reb_pv = problem.barrier.map_or(0.0, |b| {
             b.rebate_pv(knot.time, problem.maturity, market.discount_curve)
         });
 
-        for i in 0..n {
-            let s_post = market
-                .dividend_policy
-                .post_dividend_spot(grid.nodes[i], div_amount);
-            ws.v_next[i] = if let Some(bar) = problem.barrier
-                && bar.is_continuous
-                && bar.is_knocked(s_post)
-            {
+        for (dst, node) in ws.v_next[..n].iter_mut().zip(jump_nodes) {
+            *dst = if node.knocked_continuous {
                 reb_pv
             } else {
-                pchip_eval(&grid.nodes[..n], &ws.v_curr[..n], &ws.slopes[..n], s_post)
+                node.interp.eval_pchip(&ws.v_curr[..n], &ws.slopes[..n])
             };
         }
         apply_dirichlet_endpoints(
@@ -2044,7 +2074,7 @@ pub(super) fn record_snapshot(
     // Use monotone PCHIP for PV interpolation (prevents overshoots near barrier/digital cliffs)
     // and linear interpolation for finite-difference derivatives.
     if need_pv {
-        pchip_slopes(&grid.nodes[..n], &ws.v_curr[..n], &mut ws.slopes[..n]);
+        pchip_slopes_grid(grid, &ws.v_curr[..n], &mut ws.slopes[..n]);
     }
 
     let (r, drift_rate, lv_slice) = if need_theta {
@@ -2137,16 +2167,21 @@ fn fill_interior_node(
     let mut gamma = a * grid.d2_plus[i] + b * grid.d1_plus[i];
 
     // Selective upwind fallback ONLY if central convection breaks M-matrix positivity.
+    let st = grid.stencils[i - 1];
     if alpha < 0.0 {
-        let inv_hp = grid.inv_hp[i];
-        alpha = a * grid.d2_minus[i];
-        beta = a * grid.d2_zero[i] - b * inv_hp - r_bar;
-        gamma = a * grid.d2_plus[i] + b * inv_hp;
+        let s = grid.nodes[i];
+        let drift = if s > 0.0 { b / s } else { 0.0 };
+        let b_inv_hp = drift * st.s_inv_hp;
+        alpha = a * st.d2_m;
+        beta = a * st.d2_z - b_inv_hp - r_bar;
+        gamma = a * st.d2_p + b_inv_hp;
     } else if gamma < 0.0 {
-        let inv_hm = grid.inv_hm[i];
-        alpha = a * grid.d2_minus[i] - b * inv_hm;
-        beta = a * grid.d2_zero[i] + b * inv_hm - r_bar;
-        gamma = a * grid.d2_plus[i];
+        let s = grid.nodes[i];
+        let drift = if s > 0.0 { b / s } else { 0.0 };
+        let b_inv_hm = drift * st.s_inv_hm;
+        alpha = a * st.d2_m - b_inv_hm;
+        beta = a * st.d2_z + b_inv_hm - r_bar;
+        gamma = a * st.d2_p;
     }
 
     ws.lower[i] = -t_dt * alpha;

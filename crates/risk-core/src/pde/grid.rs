@@ -5,6 +5,35 @@ use crate::{DomainError, market::CashDividend};
 
 const KNOT_TOL: f64 = 1e-12;
 
+/// Compact 64-byte (one cache line) precomputed stencil data for a single interior node `i = 1..n-1`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StencilNode {
+    pub(crate) d2_m: f64,
+    pub(crate) d2_z: f64,
+    pub(crate) d2_p: f64,
+    pub(crate) s_d1_m: f64,
+    pub(crate) s_d1_z: f64,
+    pub(crate) s_d1_p: f64,
+    pub(crate) s_inv_hp: f64,
+    pub(crate) s_inv_hm: f64,
+}
+
+/// Precomputed interior PCHIP harmonic-mean weights for a fixed [`SpatialGrid`] node `i = 1..n-1`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PchipWeight {
+    pub(crate) inv_hp: f64,
+    pub(crate) a1: f64,
+    pub(crate) a2: f64,
+}
+
+/// Precomputed interpolation metadata for a single node across a discrete dividend jump.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DividendJumpNode {
+    pub(crate) interp: QuerySpotInterp,
+    pub(crate) knocked_continuous: bool,
+}
+
 /// Non-uniform 1D spot grid with precomputed 3-point finite-difference stencil weights.
 ///
 /// Using a `sinh` coordinate transformation concentrates grid resolution around the strike
@@ -23,9 +52,11 @@ pub struct SpatialGrid {
     pub(crate) d2_minus: Vec<f64>,
     pub(crate) d2_zero: Vec<f64>,
     pub(crate) d2_plus: Vec<f64>,
-    // Precomputed inverse node spacings for branchless upwind fallback
-    pub(crate) inv_hm: Vec<f64>,
-    pub(crate) inv_hp: Vec<f64>,
+    // Packed 64-byte interior stencil entries (len = num_nodes - 2)
+    pub(crate) stencils: Vec<StencilNode>,
+    // Precomputed PCHIP weights for interior nodes (len = num_nodes - 2)
+    pub(crate) pchip_weights: Vec<PchipWeight>,
+    pub(crate) inv_h0: f64,
 }
 
 impl SpatialGrid {
@@ -36,6 +67,7 @@ impl SpatialGrid {
     /// # Errors
     /// Returns [`DomainError::InvalidGrid`] if bounds are invalid, `num_nodes < 5`,
     /// or `stretch_factor <= 0.0`.
+    #[allow(clippy::too_many_lines)]
     pub fn sinh_stretched(
         s_min: f64,
         s_max: f64,
@@ -109,23 +141,52 @@ impl SpatialGrid {
         let mut d2_minus = vec![0.0; num_nodes];
         let mut d2_zero = vec![0.0; num_nodes];
         let mut d2_plus = vec![0.0; num_nodes];
-        let mut inv_hm = vec![0.0; num_nodes];
-        let mut inv_hp = vec![0.0; num_nodes];
+        let mut stencils = Vec::with_capacity(num_nodes - 2);
+        let mut pchip_weights = Vec::with_capacity(num_nodes - 2);
+
+        let inv_h0 = 1.0 / (nodes[1] - nodes[0]);
 
         for i in 1..num_nodes - 1 {
-            let hm = nodes[i] - nodes[i - 1];
-            let hp = nodes[i + 1] - nodes[i];
+            let s = nodes[i];
+            let hm = s - nodes[i - 1];
+            let hp = nodes[i + 1] - s;
             let sum = hm + hp;
-            d1_minus[i] = -hp / (hm * sum);
-            d1_zero[i] = (hp - hm) / (hm * hp);
-            d1_plus[i] = hm / (hp * sum);
+            let d1_m = -hp / (hm * sum);
+            let d1_z = (hp - hm) / (hm * hp);
+            let d1_p = hm / (hp * sum);
+            let d2_m = 2.0 / (hm * sum);
+            let d2_z = -2.0 / (hm * hp);
+            let d2_p = 2.0 / (hp * sum);
+            let inv_hm = 1.0 / hm;
+            let inv_hp = 1.0 / hp;
 
-            d2_minus[i] = 2.0 / (hm * sum);
-            d2_zero[i] = -2.0 / (hm * hp);
-            d2_plus[i] = 2.0 / (hp * sum);
+            d1_minus[i] = d1_m;
+            d1_zero[i] = d1_z;
+            d1_plus[i] = d1_p;
 
-            inv_hm[i] = 1.0 / hm;
-            inv_hp[i] = 1.0 / hp;
+            d2_minus[i] = d2_m;
+            d2_zero[i] = d2_z;
+            d2_plus[i] = d2_p;
+
+            stencils.push(StencilNode {
+                d2_m,
+                d2_z,
+                d2_p,
+                s_d1_m: s * d1_m,
+                s_d1_z: s * d1_z,
+                s_d1_p: s * d1_p,
+                s_inv_hp: s * inv_hp,
+                s_inv_hm: s * inv_hm,
+            });
+
+            let w1 = 2.0 * hp + hm;
+            let w2 = hp + 2.0 * hm;
+            let inv_w = 1.0 / (w1 + w2);
+            pchip_weights.push(PchipWeight {
+                inv_hp,
+                a1: w1 * inv_w,
+                a2: w2 * inv_w,
+            });
         }
 
         Ok(Self {
@@ -138,8 +199,9 @@ impl SpatialGrid {
             d2_minus,
             d2_zero,
             d2_plus,
-            inv_hm,
-            inv_hp,
+            stencils,
+            pchip_weights,
+            inv_h0,
         })
     }
 
@@ -302,6 +364,24 @@ impl SpatialGrid {
             out.push(entry);
         }
         out
+    }
+
+    /// Precomputes exact PCHIP interpolation weights and continuous knock-out flags for a discrete
+    /// dividend jump mapping `V(S, t^-) = V(s_post, t^+)`.
+    pub(crate) fn build_dividend_jump_nodes(
+        &self,
+        post_spots: &[f64],
+        knocked_flags: &[bool],
+    ) -> Vec<DividendJumpNode> {
+        debug_assert_eq!(post_spots.len(), knocked_flags.len());
+        self.build_query_interp(post_spots)
+            .into_iter()
+            .zip(knocked_flags)
+            .map(|(interp, &knocked_continuous)| DividendJumpNode {
+                interp,
+                knocked_continuous,
+            })
+            .collect()
     }
 }
 
