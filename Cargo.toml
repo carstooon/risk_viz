@@ -15,6 +15,7 @@ pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 eframe = "0.38"
 glam = "0.33"
 bytemuck = { version = "1", features = ["derive"] }
+fearless_simd = "1.4"
 risk-core = { path = "crates/risk-core" }
 
 [workspace.lints.rust]

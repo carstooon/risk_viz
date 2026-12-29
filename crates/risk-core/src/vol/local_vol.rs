@@ -340,6 +340,73 @@ impl LocalVolTimeSlice {
     }
 }
 
+/// Borrows all step-constant parameters and spatial geometry slices required by the fused
+/// 4-wide SIMD Dupire-SSVI PDE assembly kernel.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StepDiffusionViewX4<'a> {
+    pub(crate) eta: f64,
+    pub(crate) rho: f64,
+    pub(crate) denom_floor: f64,
+    pub(crate) min_lv_sq: f64,
+    pub(crate) max_lv_sq: f64,
+    pub(crate) theta: [f64; 4],
+    pub(crate) theta_prime: [f64; 4],
+    pub(crate) phi: [f64; 4],
+    pub(crate) lambda: [f64; 4],
+    pub(crate) half_x_sq: &'a [f64],
+    pub(crate) y_dupire: &'a [f64],
+    pub(crate) y_ssvi: Option<&'a [f64]>,
+}
+
+#[derive(Clone, Copy)]
+struct StepViewMeta {
+    eta: f64,
+    rho: f64,
+    gamma: f64,
+    denom_floor: f64,
+    min_lv_sq: f64,
+    max_lv_sq: f64,
+    t_eff: f64,
+}
+
+#[inline]
+fn build_step_view_x4<'a>(
+    meta: StepViewMeta,
+    ivs: [&ImpliedVolSurface; 4],
+    half_x_sq: &'a [f64],
+    y_dupire: &'a [f64],
+    y_ssvi: Option<&'a [f64]>,
+) -> StepDiffusionViewX4<'a> {
+    let mut theta = [0.0; 4];
+    let mut theta_prime = [0.0; 4];
+    let mut phi = [0.0; 4];
+    let mut lambda = [0.0; 4];
+    for k in 0..4 {
+        let atm = ivs[k].atm_curve();
+        let th = atm.total_variance_raw(meta.t_eff).max(THETA_FLOOR);
+        theta[k] = th;
+        theta_prime[k] = atm.forward_variance_raw(meta.t_eff);
+        if meta.eta != 0.0 {
+            phi[k] = ivs[k].params().phi(th);
+            lambda[k] = (1.0 - meta.gamma) / (1.0 + th);
+        }
+    }
+    StepDiffusionViewX4 {
+        eta: meta.eta,
+        rho: meta.rho,
+        denom_floor: meta.denom_floor,
+        min_lv_sq: meta.min_lv_sq,
+        max_lv_sq: meta.max_lv_sq,
+        theta,
+        theta_prime,
+        phi,
+        lambda,
+        half_x_sq,
+        y_dupire,
+        y_ssvi,
+    }
+}
+
 /// Precomputed volatility-independent pure-spot geometry (`half_x_sq`, `y_dupire`, optional
 /// `y_ssvi`) for a frozen `(SpatialGrid, TimeGrid)` across all rows of a `SpotVsVol` sweep.
 #[derive(Debug, Clone)]
@@ -418,6 +485,36 @@ impl FrozenLocalVolGeom {
                 *a_out = pure_var * h;
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn step_diffusion_view_x4<'a>(
+        &'a self,
+        step_idx: usize,
+        ivs: [&ImpliedVolSurface; 4],
+    ) -> StepDiffusionViewX4<'a> {
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let y_ssvi = if self.has_distinct_y_ssvi {
+            Some(&self.y_ssvi[row_start..row_end])
+        } else {
+            None
+        };
+        build_step_view_x4(
+            StepViewMeta {
+                eta: self.eta,
+                rho: self.rho,
+                gamma: self.gamma,
+                denom_floor: self.denom_floor,
+                min_lv_sq: self.min_lv_sq,
+                max_lv_sq: self.max_lv_sq,
+                t_eff: self.step_t_eff[step_idx],
+            },
+            ivs,
+            &self.half_x_sq[row_start..row_end],
+            &self.y_dupire[row_start..row_end],
+            y_ssvi,
+        )
     }
 }
 
@@ -585,6 +682,37 @@ impl SharedAnchorGeom {
                 *a_out = pure_var * h;
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn step_diffusion_view_x4<'a>(
+        &'a self,
+        step_idx: usize,
+        y_dupire: &'a [f64],
+        ivs: [&ImpliedVolSurface; 4],
+    ) -> StepDiffusionViewX4<'a> {
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let y_ssvi = if self.sticky_rule == VolStickyRule::StickyStrike {
+            Some(&self.y_ssvi_ref[row_start..row_end])
+        } else {
+            None
+        };
+        build_step_view_x4(
+            StepViewMeta {
+                eta: self.eta,
+                rho: self.rho,
+                gamma: self.gamma,
+                denom_floor: self.denom_floor,
+                min_lv_sq: self.min_lv_sq,
+                max_lv_sq: self.max_lv_sq,
+                t_eff: self.step_t_eff[step_idx],
+            },
+            ivs,
+            &self.half_x_sq[row_start..row_end],
+            &y_dupire[row_start..row_end],
+            y_ssvi,
+        )
     }
 }
 

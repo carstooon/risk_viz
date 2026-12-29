@@ -3,6 +3,8 @@
 //! Both routines reuse caller-provided scratch buffers so inner PDE loops run with zero
 //! heap allocations.
 
+use fearless_simd::{Simd, f64x4, prelude::*};
+
 use crate::DomainError;
 
 const MIN_PIVOT: f64 = 1e-15;
@@ -98,6 +100,120 @@ pub fn solve_tridiagonal(
     out[n - 1] = d_prime[n - 1];
     for i in (0..n - 1).rev() {
         out[i] = d_prime[i] - c_prime[i] * out[i + 1];
+    }
+
+    Ok(())
+}
+
+/// Reusable AoSoA-4 scratch buffers for solving four independent tridiagonal systems in lockstep.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThomasWorkspaceX4 {
+    c_prime: Vec<[f64; 4]>,
+    d_prime: Vec<[f64; 4]>,
+}
+
+impl ThomasWorkspaceX4 {
+    fn ensure_len(&mut self, n: usize) {
+        if self.c_prime.len() < n {
+            self.c_prime.resize(n, [0.0; 4]);
+        }
+        if self.d_prime.len() < n {
+            self.d_prime.resize(n, [0.0; 4]);
+        }
+    }
+}
+
+/// Solves four independent tridiagonal systems `A_k x_k = rhs_k` (`k = 0..4`) simultaneously in
+/// lockstep using 4-wide `f64x4` SIMD lanes.
+///
+/// # Errors
+/// Returns [`DomainError::PdeFailure`] if slice lengths mismatch, `n == 0`, or any lane encounters
+/// a near-zero or non-finite pivot.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+pub(crate) fn solve_tridiagonal_x4<S: Simd>(
+    simd: S,
+    lower: &[[f64; 4]],
+    diag: &[[f64; 4]],
+    upper: &[[f64; 4]],
+    rhs: &[[f64; 4]],
+    out: &mut [[f64; 4]],
+    ws: &mut ThomasWorkspaceX4,
+) -> Result<(), DomainError> {
+    let n = diag.len();
+    if n == 0 || lower.len() != n || upper.len() != n || rhs.len() != n || out.len() != n {
+        return Err(DomainError::PdeFailure {
+            reason: "4-wide tridiagonal system dimension mismatch or empty system",
+        });
+    }
+
+    let min_pivot = f64x4::splat(simd, MIN_PIVOT);
+    let one = f64x4::splat(simd, 1.0);
+
+    let pivot0 = f64x4::simd_from(simd, diag[0]);
+    if !(pivot0.is_finite() & pivot0.abs().simd_ge(min_pivot)).all_true() {
+        return Err(DomainError::PdeFailure {
+            reason: "near-zero or non-finite initial pivot in 4-wide Thomas solver",
+        });
+    }
+
+    if n == 1 {
+        let x0 = f64x4::simd_from(simd, rhs[0]) / pivot0;
+        if !x0.is_finite().all_true() {
+            return Err(DomainError::PdeFailure {
+                reason: "non-finite solution in 4-wide 1x1 tridiagonal solve",
+            });
+        }
+        out[0] = x0.into();
+        return Ok(());
+    }
+
+    ws.ensure_len(n);
+    let c_prime = &mut ws.c_prime[..n];
+    let d_prime = &mut ws.d_prime[..n];
+
+    let inv_p0 = one / pivot0;
+    let mut c_prev = f64x4::simd_from(simd, upper[0]) * inv_p0;
+    let mut d_prev = f64x4::simd_from(simd, rhs[0]) * inv_p0;
+    c_prime[0] = c_prev.into();
+    d_prime[0] = d_prev.into();
+
+    let last = n - 1;
+    // Forward elimination (peeling `last` avoids storing unused `c_prime[last]`).
+    for i in 1..last {
+        let neg_l = -f64x4::simd_from(simd, lower[i]);
+        let d = f64x4::simd_from(simd, diag[i]);
+        let denom = neg_l.mul_add(c_prev, d);
+        if !(denom.is_finite() & denom.abs().simd_ge(min_pivot)).all_true() {
+            return Err(DomainError::PdeFailure {
+                reason: "near-zero or non-finite pivot during 4-wide Thomas forward sweep",
+            });
+        }
+        let inv_denom = one / denom;
+        let u = f64x4::simd_from(simd, upper[i]);
+        let r = f64x4::simd_from(simd, rhs[i]);
+        c_prev = u * inv_denom;
+        d_prev = neg_l.mul_add(d_prev, r) * inv_denom;
+        c_prime[i] = c_prev.into();
+        d_prime[i] = d_prev.into();
+    }
+
+    let neg_l_last = -f64x4::simd_from(simd, lower[last]);
+    let denom_last = neg_l_last.mul_add(c_prev, f64x4::simd_from(simd, diag[last]));
+    if !(denom_last.is_finite() & denom_last.abs().simd_ge(min_pivot)).all_true() {
+        return Err(DomainError::PdeFailure {
+            reason: "near-zero or non-finite final pivot in 4-wide Thomas solver",
+        });
+    }
+    let mut x_next = neg_l_last.mul_add(d_prev, f64x4::simd_from(simd, rhs[last])) / denom_last;
+    out[last] = x_next.into();
+
+    // Back substitution keeping `x_next` in a SIMD register.
+    for i in (0..last).rev() {
+        let cp = f64x4::simd_from(simd, c_prime[i]);
+        let dp = f64x4::simd_from(simd, d_prime[i]);
+        x_next = (-cp).mul_add(x_next, dp);
+        out[i] = x_next.into();
     }
 
     Ok(())
@@ -577,6 +693,119 @@ mod tests {
             assert!((v_got - v_ref).abs() < 1e-13, "val mismatch at {x}");
             assert!((d1_got - d1_ref).abs() < 1e-13, "d1 mismatch at {x}");
             assert!((d2_got - d2_ref).abs() < 1e-13, "d2 mismatch at {x}");
+        }
+    }
+
+    #[test]
+    fn thomas_solver_x4_matches_scalar_and_rejects_singular() {
+        use fearless_simd::{Level, dispatch};
+
+        let n = 64;
+        let mut lower_s = [(); 4].map(|()| vec![0.0; n]);
+        let mut diag_s = [(); 4].map(|()| vec![0.0; n]);
+        let mut upper_s = [(); 4].map(|()| vec![0.0; n]);
+        let mut rhs_s = [(); 4].map(|()| vec![0.0; n]);
+        let mut out_ref = [(); 4].map(|()| vec![0.0; n]);
+
+        let mut ws_s = ThomasWorkspace::new();
+        for lane in 0..4 {
+            let scale = 1.0 + 0.35 * (lane as f64);
+            for i in 0..n {
+                diag_s[lane][i] = 4.0 * scale + 0.1 * (i as f64);
+                if i > 0 {
+                    lower_s[lane][i] = -1.1 - 0.1 * (lane as f64);
+                }
+                if i + 1 < n {
+                    upper_s[lane][i] = -0.7 - 0.08 * (lane as f64);
+                }
+                rhs_s[lane][i] = ((i as f64) * (0.17 + 0.05 * (lane as f64))).sin() + scale;
+            }
+            solve_tridiagonal(
+                &lower_s[lane],
+                &diag_s[lane],
+                &upper_s[lane],
+                &rhs_s[lane],
+                &mut out_ref[lane],
+                &mut ws_s,
+            )
+            .unwrap();
+        }
+
+        let lower: Vec<[f64; 4]> = (0..n)
+            .map(|i| std::array::from_fn(|k| lower_s[k][i]))
+            .collect();
+        let diag: Vec<[f64; 4]> = (0..n)
+            .map(|i| std::array::from_fn(|k| diag_s[k][i]))
+            .collect();
+        let upper: Vec<[f64; 4]> = (0..n)
+            .map(|i| std::array::from_fn(|k| upper_s[k][i]))
+            .collect();
+        let rhs: Vec<[f64; 4]> = (0..n)
+            .map(|i| std::array::from_fn(|k| rhs_s[k][i]))
+            .collect();
+
+        for level in [Level::new(), Level::baseline()] {
+            let mut ws4 = ThomasWorkspaceX4::default();
+            let mut out4 = vec![[0.0; 4]; n];
+            dispatch!(level, simd =>
+                solve_tridiagonal_x4(simd, &lower, &diag, &upper, &rhs, &mut out4, &mut ws4)
+            )
+            .unwrap();
+
+            for i in 0..n {
+                for lane in 0..4 {
+                    assert!(
+                        (out4[i][lane] - out_ref[lane][i]).abs() < 1e-13,
+                        "Thomas x4 mismatch at i={i}, lane={lane}: got {}, ref {}",
+                        out4[i][lane],
+                        out_ref[lane][i]
+                    );
+                }
+            }
+
+            // 1x1 system
+            let mut out1 = [[0.0; 4]];
+            dispatch!(level, simd =>
+                solve_tridiagonal_x4(simd, &[[0.0; 4]], &[[2.0, 4.0, 5.0, 8.0]], &[[0.0; 4]], &[[4.0, 12.0, 15.0, 32.0]], &mut out1, &mut ws4)
+            )
+            .unwrap();
+            assert_eq!(out1[0], [2.0, 3.0, 3.0, 4.0]);
+
+            // Singular and NaN pivots detected in every individual lane
+            for bad_lane in 0..4 {
+                for bad_val in [0.0, f64::NAN] {
+                    let mut d_bad = diag.clone();
+                    d_bad[0][bad_lane] = bad_val;
+                    assert!(
+                        dispatch!(level, simd =>
+                            solve_tridiagonal_x4(simd, &lower, &d_bad, &upper, &rhs, &mut out4, &mut ws4)
+                        )
+                        .is_err()
+                    );
+
+                    let mut d_bad_mid = diag.clone();
+                    let mut l_bad_mid = lower.clone();
+                    d_bad_mid[n / 2][bad_lane] = bad_val;
+                    l_bad_mid[n / 2][bad_lane] = 0.0;
+                    assert!(
+                        dispatch!(level, simd =>
+                            solve_tridiagonal_x4(simd, &l_bad_mid, &d_bad_mid, &upper, &rhs, &mut out4, &mut ws4)
+                        )
+                        .is_err()
+                    );
+
+                    let mut d_bad_last = diag.clone();
+                    let mut l_bad_last = lower.clone();
+                    d_bad_last[n - 1][bad_lane] = bad_val;
+                    l_bad_last[n - 1][bad_lane] = 0.0;
+                    assert!(
+                        dispatch!(level, simd =>
+                            solve_tridiagonal_x4(simd, &l_bad_last, &d_bad_last, &upper, &rhs, &mut out4, &mut ws4)
+                        )
+                        .is_err()
+                    );
+                }
+            }
         }
     }
 }

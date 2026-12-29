@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod grid;
+mod simd_x4;
 pub mod solver;
 pub mod surface;
 #[cfg(test)]

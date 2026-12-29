@@ -3098,6 +3098,7 @@ name = "risk-core"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "fearless_simd",
  "libm",
  "pprof",
  "rayon",

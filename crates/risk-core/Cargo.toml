@@ -10,6 +10,7 @@ workspace = true
 thiserror.workspace = true
 rayon.workspace = true
 libm.workspace = true
+fearless_simd.workspace = true
 
 [dev-dependencies]
 criterion = { workspace = true, features = ["html_reports"] }

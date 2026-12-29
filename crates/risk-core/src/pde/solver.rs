@@ -18,6 +18,7 @@ use crate::{
     pde::{
         config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
         grid::{QuerySpotInterp, SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
+        simd_x4::{PdeWorkspaceX4, StepVolSourceX4, solve_problem_x4_dispatched},
         tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
     },
     portfolio::{Greeks, RiskMetric},
@@ -28,11 +29,11 @@ use crate::{
     },
 };
 
-const TIME_TOL: f64 = 1e-12;
+pub(super) const TIME_TOL: f64 = 1e-12;
 const DEFAULT_VOL_BUMP: f64 = 5e-4;
 
 #[derive(Clone, Copy)]
-enum TerminalPayoff {
+pub(super) enum TerminalPayoff {
     Vanilla(OptionType, f64),
     Digital(OptionType, f64),
     /// `vanilla(S) - rebate`, used as the Out-leg terminal payoff in Knock-In parity.
@@ -65,7 +66,7 @@ impl TerminalPayoff {
 
     /// Exact average of the payoff over `[a, b]` to eliminate sub-grid kink/jump error.
     #[inline]
-    fn cell_average(self, a: f64, b: f64) -> f64 {
+    pub(super) fn cell_average(self, a: f64, b: f64) -> f64 {
         let w = b - a;
         if w <= 0.0 {
             return self.point_value(a);
@@ -115,7 +116,7 @@ impl TerminalPayoff {
 }
 
 #[derive(Clone, Copy)]
-enum BoundaryCondition {
+pub(super) enum BoundaryCondition {
     /// Zero-spot absorbing boundary: `dV/dt - r * V = 0`.
     AbsorbingZero,
     /// Far-field linearity boundary: `d^2V/dS^2 = 0`.
@@ -125,18 +126,18 @@ enum BoundaryCondition {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveBarrier {
-    barrier: f64,
-    is_down: bool,
-    is_continuous: bool,
-    monitored_at_expiry: bool,
-    rebate: f64,
-    timing: RebateTiming,
+pub(super) struct ActiveBarrier {
+    pub(super) barrier: f64,
+    pub(super) is_down: bool,
+    pub(super) is_continuous: bool,
+    pub(super) monitored_at_expiry: bool,
+    pub(super) rebate: f64,
+    pub(super) timing: RebateTiming,
 }
 
 impl ActiveBarrier {
     #[inline]
-    fn rebate_pv(self, t: f64, maturity: f64, discount_curve: &YieldCurve) -> f64 {
+    pub(super) fn rebate_pv(self, t: f64, maturity: f64, discount_curve: &YieldCurve) -> f64 {
         eval_rebate_pv(self.rebate, self.timing, t, maturity, discount_curve)
     }
 
@@ -154,7 +155,7 @@ impl ActiveBarrier {
     }
 
     #[inline]
-    fn is_knocked(self, spot: f64) -> bool {
+    pub(super) fn is_knocked(self, spot: f64) -> bool {
         if self.is_down {
             spot <= self.barrier
         } else {
@@ -164,17 +165,17 @@ impl ActiveBarrier {
 }
 
 /// Core specification for a single continuous/discrete PDE backward solve.
-struct PdeProblem<'a> {
-    payoff: TerminalPayoff,
-    maturity: f64,
-    left_bc: BoundaryCondition,
-    right_bc: BoundaryCondition,
-    barrier: Option<ActiveBarrier>,
+pub(super) struct PdeProblem<'a> {
+    pub(super) payoff: TerminalPayoff,
+    pub(super) maturity: f64,
+    pub(super) left_bc: BoundaryCondition,
+    pub(super) right_bc: BoundaryCondition,
+    pub(super) barrier: Option<ActiveBarrier>,
     discrete_obs_times: &'a [f64],
 }
 
 /// Decomposition of a [`BarrierOption`] into either one Knock-Out PDE or two Knock-In parity PDEs.
-enum BarrierProblems<'a> {
+pub(super) enum BarrierProblems<'a> {
     KnockOut(PdeProblem<'a>),
     KnockIn {
         vanilla: PdeProblem<'static>,
@@ -183,7 +184,7 @@ enum BarrierProblems<'a> {
 }
 
 #[inline]
-fn plain_problem(payoff: TerminalPayoff, maturity: f64) -> PdeProblem<'static> {
+pub(super) fn plain_problem(payoff: TerminalPayoff, maturity: f64) -> PdeProblem<'static> {
     PdeProblem {
         payoff,
         maturity,
@@ -194,7 +195,7 @@ fn plain_problem(payoff: TerminalPayoff, maturity: f64) -> PdeProblem<'static> {
     }
 }
 
-fn barrier_problems(bar: &BarrierOption) -> BarrierProblems<'_> {
+pub(super) fn barrier_problems(bar: &BarrierOption) -> BarrierProblems<'_> {
     let mat = bar.maturity().years();
     let k = bar.strike().value();
     let b = bar.barrier().value();
@@ -250,10 +251,10 @@ fn barrier_problems(bar: &BarrierOption) -> BarrierProblems<'_> {
 }
 
 /// Precomputed spatial + temporal grid pair that can be frozen across vol bumps (`Vega`, `Vanna`, `Volga`).
-pub(crate) struct FrozenPdePlan {
-    grid: SpatialGrid,
-    time_grid: TimeGrid,
-    query_interp: Vec<QuerySpotInterp>,
+pub(super) struct FrozenPdePlan {
+    pub(super) grid: SpatialGrid,
+    pub(super) time_grid: TimeGrid,
+    pub(super) query_interp: Vec<QuerySpotInterp>,
 }
 
 /// Output target for [`accumulate_instrument_vol_sweep_frozen`].
@@ -387,20 +388,20 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
 }
 
 #[derive(Clone, Copy)]
-struct StepRates {
-    r_bar: f64,
-    drift_rate: f64,
+pub(super) struct StepRates {
+    pub(super) r_bar: f64,
+    pub(super) drift_rate: f64,
 }
 
 #[derive(Clone, Copy)]
-struct CachedLocalVol<'a> {
-    source: CachedLocalSource<'a>,
-    iv: &'a ImpliedVolSurface,
-    base: &'a LocalVolSurface,
+pub(super) struct CachedLocalVol<'a> {
+    pub(super) source: CachedLocalSource<'a>,
+    pub(super) iv: &'a ImpliedVolSurface,
+    pub(super) base: &'a LocalVolSurface,
 }
 
 #[derive(Clone, Copy)]
-enum CachedLocalSource<'a> {
+pub(super) enum CachedLocalSource<'a> {
     Frozen(&'a FrozenLocalVolGeom),
     SharedAnchor {
         geom: &'a SharedAnchorGeom,
@@ -413,10 +414,10 @@ enum CachedLocalSource<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct SolveOverrides<'a> {
-    step_rates: Option<&'a [StepRates]>,
-    lv_cached: Option<CachedLocalVol<'a>>,
-    mask: SnapshotMask,
+pub(super) struct SolveOverrides<'a> {
+    pub(super) step_rates: Option<&'a [StepRates]>,
+    pub(super) lv_cached: Option<CachedLocalVol<'a>>,
+    pub(super) mask: SnapshotMask,
 }
 
 impl SolveOverrides<'_> {
@@ -440,7 +441,7 @@ enum StepVolSource<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum SnapshotVol<'a> {
+pub(super) enum SnapshotVol<'a> {
     Market(PdeVol<'a>),
     ShiftedLocal {
         base: &'a LocalVolSurface,
@@ -460,6 +461,19 @@ fn extract_metric(metric: RiskMetric, buf: &PdeSnapshotSet, ix: usize) -> f64 {
     }
 }
 
+enum RowTask<T> {
+    Simd4 {
+        anchor_idx: usize,
+        vol_base: usize,
+        dst: T,
+    },
+    Scalar {
+        anchor_idx: usize,
+        vol_idx: usize,
+        dst: T,
+    },
+}
+
 #[derive(Clone, Copy)]
 struct FrozenSweepRunner<'a> {
     problem: &'a PdeProblem<'a>,
@@ -469,6 +483,7 @@ struct FrozenSweepRunner<'a> {
     lv_geom: Option<&'a FrozenLocalVolGeom>,
     shifted_ivs: Option<&'a [ImpliedVolSurface]>,
     mask: SnapshotMask,
+    simd_level: fearless_simd::Level,
 }
 
 impl FrozenSweepRunner<'_> {
@@ -526,6 +541,52 @@ impl FrozenSweepRunner<'_> {
             )
         }
     }
+
+    fn solve_chunk4(
+        self,
+        vol_base: usize,
+        vols: &[f64],
+        ws: &mut PdeWorkspaceX4,
+        outs: &mut [PdeSnapshotSet; 4],
+    ) -> Result<(), DomainError> {
+        let snaps = [0.0];
+        let vol_src = if let (PdeVol::Local { surface, .. }, Some(geom), Some(ivs)) = (
+            self.sweep.spec.base_market.vol,
+            self.lv_geom,
+            self.shifted_ivs,
+        ) {
+            StepVolSourceX4::FrozenLocal {
+                geom,
+                ivs: [
+                    &ivs[vol_base],
+                    &ivs[vol_base + 1],
+                    &ivs[vol_base + 2],
+                    &ivs[vol_base + 3],
+                ],
+                base: surface,
+            }
+        } else {
+            StepVolSourceX4::Flat([
+                vols[vol_base],
+                vols[vol_base + 1],
+                vols[vol_base + 2],
+                vols[vol_base + 3],
+            ])
+        };
+        solve_problem_x4_dispatched(
+            self.simd_level,
+            self.problem,
+            self.plan,
+            self.sweep.spec.base_market,
+            self.step_rates,
+            vol_src,
+            self.sweep.spec.query_spots,
+            &snaps,
+            self.mask,
+            ws,
+            outs,
+        )
+    }
 }
 
 pub(crate) fn precompute_shifted_ivs(
@@ -539,7 +600,7 @@ pub(crate) fn precompute_shifted_ivs(
         .collect()
 }
 
-fn precompute_step_rates(plan: &FrozenPdePlan, market: PdeMarket<'_>) -> Vec<StepRates> {
+pub(super) fn precompute_step_rates(plan: &FrozenPdePlan, market: PdeMarket<'_>) -> Vec<StepRates> {
     plan.time_grid
         .steps
         .iter()
@@ -565,6 +626,128 @@ fn precompute_step_rates(plan: &FrozenPdePlan, market: PdeMarket<'_>) -> Vec<Ste
         .collect()
 }
 
+fn init_x4_worker(nx: usize) -> (PdeWorkspaceX4, [PdeSnapshotSet; 4]) {
+    (
+        PdeWorkspaceX4::new(),
+        std::array::from_fn(|_| PdeSnapshotSet::zeros(nx, 1)),
+    )
+}
+
+fn push_tasks_1<'a>(
+    tasks: &mut Vec<RowTask<&'a mut [f64]>>,
+    anchor_idx: usize,
+    g0: &'a mut [f64],
+    nx: usize,
+) {
+    let mut c4 = g0.chunks_exact_mut(4 * nx);
+    let mut vol_idx = 0;
+    for s0 in c4.by_ref() {
+        tasks.push(RowTask::Simd4 {
+            anchor_idx,
+            vol_base: vol_idx,
+            dst: s0,
+        });
+        vol_idx += 4;
+    }
+    for s0 in c4.into_remainder().chunks_exact_mut(nx) {
+        tasks.push(RowTask::Scalar {
+            anchor_idx,
+            vol_idx,
+            dst: s0,
+        });
+        vol_idx += 1;
+    }
+}
+
+fn push_tasks_2<'a>(
+    tasks: &mut Vec<RowTask<(&'a mut [f64], &'a mut [f64])>>,
+    anchor_idx: usize,
+    g0: &'a mut [f64],
+    g1: &'a mut [f64],
+    nx: usize,
+) {
+    let mut c0 = g0.chunks_exact_mut(4 * nx);
+    let mut c1 = g1.chunks_exact_mut(4 * nx);
+    let mut vol_idx = 0;
+    for (s0, s1) in c0.by_ref().zip(c1.by_ref()) {
+        tasks.push(RowTask::Simd4 {
+            anchor_idx,
+            vol_base: vol_idx,
+            dst: (s0, s1),
+        });
+        vol_idx += 4;
+    }
+    for (s0, s1) in c0
+        .into_remainder()
+        .chunks_exact_mut(nx)
+        .zip(c1.into_remainder().chunks_exact_mut(nx))
+    {
+        tasks.push(RowTask::Scalar {
+            anchor_idx,
+            vol_idx,
+            dst: (s0, s1),
+        });
+        vol_idx += 1;
+    }
+}
+
+type SliceTriple<'a> = (&'a mut [f64], &'a mut [f64], &'a mut [f64]);
+
+fn push_tasks_3<'a>(
+    tasks: &mut Vec<RowTask<SliceTriple<'a>>>,
+    anchor_idx: usize,
+    g0: &'a mut [f64],
+    g1: &'a mut [f64],
+    g2: &'a mut [f64],
+    nx: usize,
+) {
+    let mut c0 = g0.chunks_exact_mut(4 * nx);
+    let mut c1 = g1.chunks_exact_mut(4 * nx);
+    let mut c2 = g2.chunks_exact_mut(4 * nx);
+    let mut vol_idx = 0;
+    for ((s0, s1), s2) in c0.by_ref().zip(c1.by_ref()).zip(c2.by_ref()) {
+        tasks.push(RowTask::Simd4 {
+            anchor_idx,
+            vol_base: vol_idx,
+            dst: (s0, s1, s2),
+        });
+        vol_idx += 4;
+    }
+    for ((s0, s1), s2) in c0
+        .into_remainder()
+        .chunks_exact_mut(nx)
+        .zip(c1.into_remainder().chunks_exact_mut(nx))
+        .zip(c2.into_remainder().chunks_exact_mut(nx))
+    {
+        tasks.push(RowTask::Scalar {
+            anchor_idx,
+            vol_idx,
+            dst: (s0, s1, s2),
+        });
+        vol_idx += 1;
+    }
+}
+
+#[inline]
+fn accum_metric_row(metric: RiskMetric, buf: &PdeSnapshotSet, scale: f64, dst: &mut [f64]) {
+    for (ix, cell) in dst.iter_mut().enumerate() {
+        *cell += scale * extract_metric(metric, buf, ix);
+    }
+}
+
+#[inline]
+fn accum_metric_chunk4(
+    metric: RiskMetric,
+    outs: &[PdeSnapshotSet; 4],
+    scale: f64,
+    nx: usize,
+    dst: &mut [f64],
+) {
+    for (lane, out) in outs.iter().enumerate() {
+        accum_metric_row(metric, out, scale, &mut dst[lane * nx..(lane + 1) * nx]);
+    }
+}
+
 fn sweep_base_metrics(
     runner: FrozenSweepRunner<'_>,
     vols: &[f64],
@@ -573,53 +756,90 @@ fn sweep_base_metrics(
     metrics: &[RiskMetric],
     out_grids: &mut [Vec<f64>],
 ) -> Result<(), DomainError> {
-    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+    let init_buf = || init_x4_worker(nx);
     match out_grids {
         [g0] => {
             let m0 = metrics[0];
-            g0.par_chunks_mut(nx).enumerate().try_for_each_init(
-                init_buf,
-                |(ws, buf), (row_idx, r0)| {
-                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
-                    for (ix, cell) in r0.iter_mut().enumerate() {
-                        *cell += scale * extract_metric(m0, buf, ix);
+            let mut tasks = Vec::new();
+            push_tasks_1(&mut tasks, 0, g0, nx);
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 { vol_base, dst, .. } => {
+                        runner.solve_chunk4(vol_base, vols, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, dst);
+                        Ok(())
                     }
-                    Ok(())
-                },
-            )
+                    RowTask::Scalar { vol_idx, dst, .. } => {
+                        runner.solve_row(vol_idx, vols[vol_idx], &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, dst);
+                        Ok(())
+                    }
+                })
         }
         [g0, g1] => {
             let (m0, m1) = (metrics[0], metrics[1]);
-            g0.par_chunks_mut(nx)
-                .zip(g1.par_chunks_mut(nx))
-                .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (row_idx, (r0, r1))| {
-                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
-                    for ix in 0..nx {
-                        r0[ix] += scale * extract_metric(m0, buf, ix);
-                        r1[ix] += scale * extract_metric(m1, buf, ix);
+            let mut tasks = Vec::new();
+            push_tasks_2(&mut tasks, 0, g0, g1, nx);
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        vol_base,
+                        dst: (r0, r1),
+                        ..
+                    } => {
+                        runner.solve_chunk4(vol_base, vols, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, r0);
+                        accum_metric_chunk4(m1, bufs, scale, nx, r1);
+                        Ok(())
                     }
-                    Ok(())
+                    RowTask::Scalar {
+                        vol_idx,
+                        dst: (r0, r1),
+                        ..
+                    } => {
+                        runner.solve_row(vol_idx, vols[vol_idx], &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, r0);
+                        accum_metric_row(m1, &bufs[0], scale, r1);
+                        Ok(())
+                    }
                 })
         }
         [g0, g1, g2] => {
             let (m0, m1, m2) = (metrics[0], metrics[1], metrics[2]);
-            g0.par_chunks_mut(nx)
-                .zip(g1.par_chunks_mut(nx))
-                .zip(g2.par_chunks_mut(nx))
-                .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (row_idx, ((r0, r1), r2))| {
-                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
-                    for ix in 0..nx {
-                        r0[ix] += scale * extract_metric(m0, buf, ix);
-                        r1[ix] += scale * extract_metric(m1, buf, ix);
-                        r2[ix] += scale * extract_metric(m2, buf, ix);
+            let mut tasks = Vec::new();
+            push_tasks_3(&mut tasks, 0, g0, g1, g2, nx);
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        vol_base,
+                        dst: (r0, r1, r2),
+                        ..
+                    } => {
+                        runner.solve_chunk4(vol_base, vols, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, r0);
+                        accum_metric_chunk4(m1, bufs, scale, nx, r1);
+                        accum_metric_chunk4(m2, bufs, scale, nx, r2);
+                        Ok(())
                     }
-                    Ok(())
+                    RowTask::Scalar {
+                        vol_idx,
+                        dst: (r0, r1, r2),
+                        ..
+                    } => {
+                        runner.solve_row(vol_idx, vols[vol_idx], &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, r0);
+                        accum_metric_row(m1, &bufs[0], scale, r1);
+                        accum_metric_row(m2, &bufs[0], scale, r2);
+                        Ok(())
+                    }
                 })
         }
         _ => {
-            let (mut ws, mut buf) = init_buf();
+            let mut ws = PdeWorkspace::new();
+            let mut buf = PdeSnapshotSet::zeros(nx, 1);
             for (row_idx, &sigma) in vols.iter().enumerate() {
                 runner.solve_row(row_idx, sigma, &mut ws, &mut buf)?;
                 let row = row_idx * nx;
@@ -654,6 +874,7 @@ fn sweep_single_problem_frozen(
 
     let vols = sweep.spec.vols;
     let step_rates = precompute_step_rates(&plan, sweep.spec.base_market);
+    let simd_level = fearless_simd::Level::new();
     let (lv_geom, shifted_ivs) = match sweep.spec.base_market.vol {
         PdeVol::Flat(_) => (None, None),
         PdeVol::Local { surface, .. } => {
@@ -685,26 +906,43 @@ fn sweep_single_problem_frozen(
                 lv_geom: lv_geom.as_ref(),
                 shifted_ivs: shifted_ivs.as_deref(),
                 mask,
+                simd_level,
             };
-            let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
-            pv_grid
-                .par_chunks_mut(nx)
-                .zip(delta_grid.par_chunks_mut(nx))
-                .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (row_idx, (pv_row, delta_row))| {
-                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
-                    if mask.has_pv() {
-                        for ix in 0..nx {
-                            pv_row[ix] += scale * buf.pv[ix];
+            let mut tasks = Vec::new();
+            push_tasks_2(&mut tasks, 0, pv_grid, delta_grid, nx);
+            tasks.into_par_iter().try_for_each_init(
+                || init_x4_worker(nx),
+                |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        vol_base,
+                        dst: (pv_chunk, delta_chunk),
+                        ..
+                    } => {
+                        runner.solve_chunk4(vol_base, vols, ws, bufs)?;
+                        if mask.has_pv() {
+                            accum_metric_chunk4(RiskMetric::Pv, bufs, scale, nx, pv_chunk);
                         }
-                    }
-                    if mask.has_delta() {
-                        for ix in 0..nx {
-                            delta_row[ix] += scale * buf.delta[ix];
+                        if mask.has_delta() {
+                            accum_metric_chunk4(RiskMetric::Delta, bufs, scale, nx, delta_chunk);
                         }
+                        Ok(())
                     }
-                    Ok(())
-                })
+                    RowTask::Scalar {
+                        vol_idx,
+                        dst: (pv_row, delta_row),
+                        ..
+                    } => {
+                        runner.solve_row(vol_idx, vols[vol_idx], &mut ws.scalar, &mut bufs[0])?;
+                        if mask.has_pv() {
+                            accum_metric_row(RiskMetric::Pv, &bufs[0], scale, pv_row);
+                        }
+                        if mask.has_delta() {
+                            accum_metric_row(RiskMetric::Delta, &bufs[0], scale, delta_row);
+                        }
+                        Ok(())
+                    }
+                },
+            )
         }
         VolSweepTarget::BaseMetrics { metrics, out_grids } => {
             let runner = FrozenSweepRunner {
@@ -715,6 +953,7 @@ fn sweep_single_problem_frozen(
                 lv_geom: lv_geom.as_ref(),
                 shifted_ivs: shifted_ivs.as_deref(),
                 mask: SnapshotMask::for_base_metrics(metrics),
+                simd_level,
             };
             sweep_base_metrics(runner, vols, nx, scale, metrics, out_grids)
         }
@@ -1236,7 +1475,7 @@ fn solve_rc_into(
     Ok(())
 }
 
-fn build_plan(
+pub(super) fn build_plan(
     problem: &PdeProblem<'_>,
     strike: f64,
     market: PdeMarket<'_>,
@@ -1334,7 +1573,7 @@ fn solve_problem_with_plan(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn solve_problem_with_plan_core(
+pub(super) fn solve_problem_with_plan_core(
     problem: &PdeProblem<'_>,
     plan: &FrozenPdePlan,
     market: PdeMarket<'_>,
@@ -1571,7 +1810,7 @@ fn assemble_tridiag_step_with(
                 let s = grid.nodes[i];
                 let a = 0.5 * sigma_sq * s * s;
                 let b = drift_rate * s;
-                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+                fill_interior_node(i, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
         }
         StepVolSource::Market(PdeVol::Local { surface, .. }) => {
@@ -1580,7 +1819,7 @@ fn assemble_tridiag_step_with(
                 let s = grid.nodes[i];
                 let a = slice.diffusion_coeff_at_spot(s);
                 let b = drift_rate * s;
-                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+                fill_interior_node(i, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
         }
         StepVolSource::CachedLocal {
@@ -1614,7 +1853,7 @@ fn assemble_tridiag_step_with(
                 let s = grid.nodes[i];
                 let a = ws.diff_a[j];
                 let b = drift_rate * s;
-                fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
+                fill_interior_node(i, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
         }
     }
@@ -1707,7 +1946,7 @@ fn apply_knot_events(
 }
 
 #[inline]
-fn eval_rebate_pv(
+pub(super) fn eval_rebate_pv(
     rebate: f64,
     timing: RebateTiming,
     t: f64,
@@ -1726,7 +1965,7 @@ fn eval_rebate_pv(
     }
 }
 
-fn apply_dirichlet_endpoints(
+pub(super) fn apply_dirichlet_endpoints(
     left_bc: BoundaryCondition,
     right_bc: BoundaryCondition,
     t: f64,
@@ -1744,7 +1983,7 @@ fn apply_dirichlet_endpoints(
 }
 
 /// Projects cell values onto the knock-out rebate on the knocked portion using exact cell fractions.
-fn apply_discrete_barrier_projection(
+pub(super) fn apply_discrete_barrier_projection(
     grid: &SpatialGrid,
     bar: ActiveBarrier,
     rebate_pv: f64,
@@ -1766,15 +2005,15 @@ fn apply_discrete_barrier_projection(
 }
 
 #[derive(Clone, Copy)]
-struct SnapshotMeta {
-    t_snap: f64,
-    prev_time: Option<f64>,
-    snap_idx: usize,
-    mask: SnapshotMask,
+pub(super) struct SnapshotMeta {
+    pub(super) t_snap: f64,
+    pub(super) prev_time: Option<f64>,
+    pub(super) snap_idx: usize,
+    pub(super) mask: SnapshotMask,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn record_snapshot(
+pub(super) fn record_snapshot(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
     market: PdeMarket<'_>,
@@ -1906,7 +2145,6 @@ fn record_snapshot(
 #[allow(clippy::too_many_arguments)]
 fn fill_interior_node(
     i: usize,
-    s: f64,
     a: f64,
     b: f64,
     r_bar: f64,
@@ -1921,12 +2159,12 @@ fn fill_interior_node(
 
     // Selective upwind fallback ONLY if central convection breaks M-matrix positivity.
     if alpha < 0.0 {
-        let inv_hp = 1.0 / (grid.nodes[i + 1] - s);
+        let inv_hp = grid.inv_hp[i];
         alpha = a * grid.d2_minus[i];
         beta = a * grid.d2_zero[i] - b * inv_hp - r_bar;
         gamma = a * grid.d2_plus[i] + b * inv_hp;
     } else if gamma < 0.0 {
-        let inv_hm = 1.0 / (s - grid.nodes[i - 1]);
+        let inv_hm = grid.inv_hm[i];
         alpha = a * grid.d2_minus[i] - b * inv_hm;
         beta = a * grid.d2_zero[i] + b * inv_hm - r_bar;
         gamma = a * grid.d2_plus[i];
@@ -2047,18 +2285,17 @@ struct MultiAnchorRowCtx<'a> {
     shared_geom: &'a SharedAnchorGeom,
     anchor_y_dupires: &'a [Vec<f64>],
     mask: SnapshotMask,
+    simd_level: fearless_simd::Level,
 }
 
 impl MultiAnchorRowCtx<'_> {
     fn solve_row(
         &self,
-        global_row: usize,
+        anchor_idx: usize,
+        vol_idx: usize,
         ws: &mut PdeWorkspace,
         buf: &mut PdeSnapshotSet,
     ) -> Result<(), DomainError> {
-        let ny = self.spec.vols.len();
-        let anchor_idx = global_row / ny;
-        let vol_idx = global_row % ny;
         let snaps = [0.0];
         let overrides = SolveOverrides {
             step_rates: Some(self.step_rates),
@@ -2083,8 +2320,44 @@ impl MultiAnchorRowCtx<'_> {
             buf,
         )
     }
+
+    fn solve_chunk4(
+        &self,
+        anchor_idx: usize,
+        vol_base: usize,
+        ws: &mut PdeWorkspaceX4,
+        outs: &mut [PdeSnapshotSet; 4],
+    ) -> Result<(), DomainError> {
+        let snaps = [0.0];
+        let ivs = self.spec.shifted_ivs;
+        let vol_src = StepVolSourceX4::MaterializedAnchor {
+            geom: self.shared_geom,
+            y_dupire: &self.anchor_y_dupires[anchor_idx],
+            ivs: [
+                &ivs[vol_base],
+                &ivs[vol_base + 1],
+                &ivs[vol_base + 2],
+                &ivs[vol_base + 3],
+            ],
+            base: &self.spec.anchor_lvs[anchor_idx],
+        };
+        solve_problem_x4_dispatched(
+            self.simd_level,
+            self.problem,
+            self.plan,
+            self.spec.base_market,
+            self.step_rates,
+            vol_src,
+            self.spec.query_spots,
+            &snaps,
+            self.mask,
+            ws,
+            outs,
+        )
+    }
 }
 
+#[allow(clippy::too_many_lines)]
 fn sweep_problem_multi_anchor(
     problem: &PdeProblem<'_>,
     strike: f64,
@@ -2095,6 +2368,8 @@ fn sweep_problem_multi_anchor(
 ) -> Result<(), DomainError> {
     let snaps = [0.0];
     let nx = spec.query_spots.len();
+    let ny = spec.vols.len();
+    let anchor_stride = ny * nx;
     let plan = build_plan(
         problem,
         strike,
@@ -2118,8 +2393,8 @@ fn sweep_problem_multi_anchor(
         .iter()
         .map(|lv_a| shared_geom.materialize_anchor_y_dupire(lv_a.scenario_spot().value()))
         .collect();
+    let simd_level = fearless_simd::Level::new();
 
-    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
     match target {
         MultiAnchorSweepTarget::PvAndDelta {
             pv_grids,
@@ -2135,25 +2410,49 @@ fn sweep_problem_multi_anchor(
                 shared_geom: &shared_geom,
                 anchor_y_dupires: &anchor_y_dupires,
                 mask,
+                simd_level,
             };
-            pv_grids
-                .par_chunks_mut(nx)
-                .zip(delta_grids.par_chunks_mut(nx))
+            let mut tasks = Vec::new();
+            for (anchor_idx, (pv_a, delta_a)) in pv_grids
+                .chunks_exact_mut(anchor_stride)
+                .zip(delta_grids.chunks_exact_mut(anchor_stride))
                 .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (global_row, (pv_row, delta_row))| {
-                    ctx.solve_row(global_row, ws, buf)?;
-                    if mask.has_pv() {
-                        for ix in 0..nx {
-                            pv_row[ix] += scale * buf.pv[ix];
+            {
+                push_tasks_2(&mut tasks, anchor_idx, pv_a, delta_a, nx);
+            }
+            tasks.into_par_iter().try_for_each_init(
+                || init_x4_worker(nx),
+                |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        anchor_idx,
+                        vol_base,
+                        dst: (pv_chunk, delta_chunk),
+                    } => {
+                        ctx.solve_chunk4(anchor_idx, vol_base, ws, bufs)?;
+                        if mask.has_pv() {
+                            accum_metric_chunk4(RiskMetric::Pv, bufs, scale, nx, pv_chunk);
                         }
-                    }
-                    if mask.has_delta() {
-                        for ix in 0..nx {
-                            delta_row[ix] += scale * buf.delta[ix];
+                        if mask.has_delta() {
+                            accum_metric_chunk4(RiskMetric::Delta, bufs, scale, nx, delta_chunk);
                         }
+                        Ok(())
                     }
-                    Ok(())
-                })
+                    RowTask::Scalar {
+                        anchor_idx,
+                        vol_idx,
+                        dst: (pv_row, delta_row),
+                    } => {
+                        ctx.solve_row(anchor_idx, vol_idx, &mut ws.scalar, &mut bufs[0])?;
+                        if mask.has_pv() {
+                            accum_metric_row(RiskMetric::Pv, &bufs[0], scale, pv_row);
+                        }
+                        if mask.has_delta() {
+                            accum_metric_row(RiskMetric::Delta, &bufs[0], scale, delta_row);
+                        }
+                        Ok(())
+                    }
+                },
+            )
         }
         MultiAnchorSweepTarget::BaseMetrics { metrics, out_grids } => {
             let ctx = MultiAnchorRowCtx {
@@ -2164,69 +2463,133 @@ fn sweep_problem_multi_anchor(
                 shared_geom: &shared_geom,
                 anchor_y_dupires: &anchor_y_dupires,
                 mask: SnapshotMask::for_base_metrics(metrics),
+                simd_level,
             };
-            sweep_multi_anchor_base(&ctx, nx, scale, metrics, out_grids)
+            sweep_multi_anchor_base(&ctx, nx, ny, scale, metrics, out_grids)
         }
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn sweep_multi_anchor_base(
     ctx: &MultiAnchorRowCtx<'_>,
     nx: usize,
+    ny: usize,
     scale: f64,
     metrics: &[RiskMetric],
     out_grids: &mut [Vec<f64>],
 ) -> Result<(), DomainError> {
-    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+    let anchor_stride = ny * nx;
+    let init_buf = || init_x4_worker(nx);
     match out_grids {
         [g0] => {
             let m0 = metrics[0];
-            g0.par_chunks_mut(nx).enumerate().try_for_each_init(
-                init_buf,
-                |(ws, buf), (global_row, r0)| {
-                    ctx.solve_row(global_row, ws, buf)?;
-                    for (ix, cell) in r0.iter_mut().enumerate() {
-                        *cell += scale * extract_metric(m0, buf, ix);
+            let mut tasks = Vec::new();
+            for (anchor_idx, a0) in g0.chunks_exact_mut(anchor_stride).enumerate() {
+                push_tasks_1(&mut tasks, anchor_idx, a0, nx);
+            }
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        anchor_idx,
+                        vol_base,
+                        dst,
+                    } => {
+                        ctx.solve_chunk4(anchor_idx, vol_base, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, dst);
+                        Ok(())
                     }
-                    Ok(())
-                },
-            )
+                    RowTask::Scalar {
+                        anchor_idx,
+                        vol_idx,
+                        dst,
+                    } => {
+                        ctx.solve_row(anchor_idx, vol_idx, &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, dst);
+                        Ok(())
+                    }
+                })
         }
         [g0, g1] => {
             let (m0, m1) = (metrics[0], metrics[1]);
-            g0.par_chunks_mut(nx)
-                .zip(g1.par_chunks_mut(nx))
+            let mut tasks = Vec::new();
+            for (anchor_idx, (a0, a1)) in g0
+                .chunks_exact_mut(anchor_stride)
+                .zip(g1.chunks_exact_mut(anchor_stride))
                 .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (global_row, (r0, r1))| {
-                    ctx.solve_row(global_row, ws, buf)?;
-                    for ix in 0..nx {
-                        r0[ix] += scale * extract_metric(m0, buf, ix);
-                        r1[ix] += scale * extract_metric(m1, buf, ix);
+            {
+                push_tasks_2(&mut tasks, anchor_idx, a0, a1, nx);
+            }
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        anchor_idx,
+                        vol_base,
+                        dst: (r0, r1),
+                    } => {
+                        ctx.solve_chunk4(anchor_idx, vol_base, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, r0);
+                        accum_metric_chunk4(m1, bufs, scale, nx, r1);
+                        Ok(())
                     }
-                    Ok(())
+                    RowTask::Scalar {
+                        anchor_idx,
+                        vol_idx,
+                        dst: (r0, r1),
+                    } => {
+                        ctx.solve_row(anchor_idx, vol_idx, &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, r0);
+                        accum_metric_row(m1, &bufs[0], scale, r1);
+                        Ok(())
+                    }
                 })
         }
         [g0, g1, g2] => {
             let (m0, m1, m2) = (metrics[0], metrics[1], metrics[2]);
-            g0.par_chunks_mut(nx)
-                .zip(g1.par_chunks_mut(nx))
-                .zip(g2.par_chunks_mut(nx))
+            let mut tasks = Vec::new();
+            for (anchor_idx, ((a0, a1), a2)) in g0
+                .chunks_exact_mut(anchor_stride)
+                .zip(g1.chunks_exact_mut(anchor_stride))
+                .zip(g2.chunks_exact_mut(anchor_stride))
                 .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (global_row, ((r0, r1), r2))| {
-                    ctx.solve_row(global_row, ws, buf)?;
-                    for ix in 0..nx {
-                        r0[ix] += scale * extract_metric(m0, buf, ix);
-                        r1[ix] += scale * extract_metric(m1, buf, ix);
-                        r2[ix] += scale * extract_metric(m2, buf, ix);
+            {
+                push_tasks_3(&mut tasks, anchor_idx, a0, a1, a2, nx);
+            }
+            tasks
+                .into_par_iter()
+                .try_for_each_init(init_buf, |(ws, bufs), task| match task {
+                    RowTask::Simd4 {
+                        anchor_idx,
+                        vol_base,
+                        dst: (r0, r1, r2),
+                    } => {
+                        ctx.solve_chunk4(anchor_idx, vol_base, ws, bufs)?;
+                        accum_metric_chunk4(m0, bufs, scale, nx, r0);
+                        accum_metric_chunk4(m1, bufs, scale, nx, r1);
+                        accum_metric_chunk4(m2, bufs, scale, nx, r2);
+                        Ok(())
                     }
-                    Ok(())
+                    RowTask::Scalar {
+                        anchor_idx,
+                        vol_idx,
+                        dst: (r0, r1, r2),
+                    } => {
+                        ctx.solve_row(anchor_idx, vol_idx, &mut ws.scalar, &mut bufs[0])?;
+                        accum_metric_row(m0, &bufs[0], scale, r0);
+                        accum_metric_row(m1, &bufs[0], scale, r1);
+                        accum_metric_row(m2, &bufs[0], scale, r2);
+                        Ok(())
+                    }
                 })
         }
         _ => {
-            let (mut ws, mut buf) = init_buf();
-            let n_rows = ctx.spec.anchor_lvs.len() * ctx.spec.vols.len();
+            let mut ws = PdeWorkspace::new();
+            let mut buf = PdeSnapshotSet::zeros(nx, 1);
+            let n_rows = ctx.spec.anchor_lvs.len() * ny;
             for global_row in 0..n_rows {
-                ctx.solve_row(global_row, &mut ws, &mut buf)?;
+                ctx.solve_row(global_row / ny, global_row % ny, &mut ws, &mut buf)?;
                 let row = global_row * nx;
                 for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
                     for ix in 0..nx {

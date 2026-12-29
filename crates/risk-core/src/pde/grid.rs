@@ -23,6 +23,9 @@ pub struct SpatialGrid {
     pub(crate) d2_minus: Vec<f64>,
     pub(crate) d2_zero: Vec<f64>,
     pub(crate) d2_plus: Vec<f64>,
+    // Precomputed inverse node spacings for branchless upwind fallback
+    pub(crate) inv_hm: Vec<f64>,
+    pub(crate) inv_hp: Vec<f64>,
 }
 
 impl SpatialGrid {
@@ -106,6 +109,8 @@ impl SpatialGrid {
         let mut d2_minus = vec![0.0; num_nodes];
         let mut d2_zero = vec![0.0; num_nodes];
         let mut d2_plus = vec![0.0; num_nodes];
+        let mut inv_hm = vec![0.0; num_nodes];
+        let mut inv_hp = vec![0.0; num_nodes];
 
         for i in 1..num_nodes - 1 {
             let hm = nodes[i] - nodes[i - 1];
@@ -118,6 +123,9 @@ impl SpatialGrid {
             d2_minus[i] = 2.0 / (hm * sum);
             d2_zero[i] = -2.0 / (hm * hp);
             d2_plus[i] = 2.0 / (hp * sum);
+
+            inv_hm[i] = 1.0 / hm;
+            inv_hp[i] = 1.0 / hp;
         }
 
         Ok(Self {
@@ -130,6 +138,8 @@ impl SpatialGrid {
             d2_minus,
             d2_zero,
             d2_plus,
+            inv_hm,
+            inv_hp,
         })
     }
 
