@@ -12,9 +12,9 @@ use risk_core::{
     RiskSurface, TimeAdvance, price_portfolio_with_engine,
 };
 
-use crate::app::{ComputeParams, compute_lv_diagnostics, compute_surface};
 use crate::mesh::{MeshOptions, SurfaceMesh, build_surface_mesh};
 use crate::overlay::AxisMode;
+use crate::scenario::{ComputeParams, compute_lv_diagnostics, compute_surface};
 
 /// Snapshot of scenario parameters submitted to the background worker.
 #[derive(Debug)]
@@ -198,10 +198,12 @@ mod tests {
         let market = reference_market().unwrap();
         let soa = reference_issuer_portfolio(&market).unwrap();
         let portfolio = Arc::new(Portfolio::from(&soa));
-        let mut params = ComputeParams::default();
-        params.grid_steps = 16;
-        params.vol_model = crate::app::VolModelChoice::Flat;
-        params.engine = crate::app::EngineChoice::Analytic;
+        let params = ComputeParams {
+            grid_steps: 16,
+            vol_model: crate::scenario::VolModelChoice::Flat,
+            engine: crate::scenario::EngineChoice::Analytic,
+            ..Default::default()
+        };
         ComputeRequest {
             job_id,
             portfolio,

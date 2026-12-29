@@ -9,8 +9,8 @@ use risk_core::{
     DividendPolicy, DividendSchedule, LocalVolDiagnostics, PdeConfig, RiskMetric, VolStickyRule,
 };
 
-use crate::app::{EngineChoice, PdeQuality, SurfaceViewMode, VolModelChoice};
 use crate::overlay::AxisMode;
+use crate::scenario::{EngineChoice, PdeQuality, SurfaceViewMode, VolModelChoice};
 
 /// Read-only snapshot of the currently active model configuration for display.
 #[derive(Debug, Clone, Copy)]

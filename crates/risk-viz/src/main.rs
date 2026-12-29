@@ -8,6 +8,7 @@ mod methodology;
 mod overlay;
 mod portfolio_manager;
 mod renderer;
+mod scenario;
 mod worker;
 
 use eframe::egui;
