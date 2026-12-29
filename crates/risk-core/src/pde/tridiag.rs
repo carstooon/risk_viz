@@ -205,6 +205,31 @@ pub fn pchip_eval(xs: &[f64], ys: &[f64], slopes: &[f64], x: f64) -> f64 {
     h00 * ys[i] + h10 * h * slopes[i] + h01 * ys[i + 1] + h11 * h * slopes[i + 1]
 }
 
+/// Precomputed linear basis weights for evaluating a [`NaturalCubicSplinePlan`] jet `(val, d1, d2)`
+/// at a fixed query coordinate as three dot products against knot values `ys`.
+#[derive(Debug, Clone)]
+pub struct SplinePointWeights {
+    pub val: Vec<f64>,
+    pub d1: Vec<f64>,
+    pub d2: Vec<f64>,
+}
+
+impl SplinePointWeights {
+    /// Evaluates `(val, d1, d2)` via dot products against knot values `ys`.
+    #[inline]
+    pub fn eval_jet(&self, ys: &[f64]) -> (f64, f64, f64) {
+        let mut v = 0.0;
+        let mut d1 = 0.0;
+        let mut d2 = 0.0;
+        for (((&y, &wv), &wd1), &wd2) in ys.iter().zip(&self.val).zip(&self.d1).zip(&self.d2) {
+            v += y * wv;
+            d1 += y * wd1;
+            d2 += y * wd2;
+        }
+        (v, d1, d2)
+    }
+}
+
 /// Precomputed `C^2` natural cubic spline factorization (`m[0] = m[n-1] = 0`) on fixed,
 /// strictly increasing knots `xs` (`n >= 3`).
 ///
@@ -340,6 +365,45 @@ impl NaturalCubicSplinePlan {
     #[inline]
     pub fn eval_jet(&self, ys: &[f64], m: &[f64], x: f64) -> (f64, f64, f64) {
         natural_cubic_spline_eval_jet(&self.xs, ys, m, x)
+    }
+
+    /// Precomputes cardinal basis weights at each coordinate in `query_xs` so repeated spline
+    /// evaluations at those coordinates reduce to small dot products with zero tridiagonal solves.
+    ///
+    /// # Errors
+    /// Returns [`DomainError::PdeFailure`] if solving the cardinal basis vectors fails.
+    pub fn precompute_point_weights(
+        &self,
+        query_xs: &[f64],
+    ) -> Result<Vec<SplinePointWeights>, DomainError> {
+        let m = self.len();
+        let mut e_k = vec![0.0; m];
+        let mut d_prime = vec![0.0; m - 2];
+        let mut m_basis = Vec::with_capacity(m);
+        for k in 0..m {
+            e_k[k] = 1.0;
+            let mut m_k = vec![0.0; m];
+            self.solve_into(&e_k, &mut m_k, &mut d_prime)?;
+            m_basis.push(m_k);
+            e_k[k] = 0.0;
+        }
+
+        let mut weights = Vec::with_capacity(query_xs.len());
+        for &x in query_xs {
+            let mut val = Vec::with_capacity(m);
+            let mut d1 = Vec::with_capacity(m);
+            let mut d2 = Vec::with_capacity(m);
+            for (k, m_k) in m_basis.iter().enumerate() {
+                e_k[k] = 1.0;
+                let (vk, d1k, d2k) = self.eval_jet(&e_k, m_k, x);
+                e_k[k] = 0.0;
+                val.push(vk);
+                d1.push(d1k);
+                d2.push(d2k);
+            }
+            weights.push(SplinePointWeights { val, d1, d2 });
+        }
+        Ok(weights)
     }
 }
 
@@ -492,6 +556,27 @@ mod tests {
                 "d2 mismatch at {x}: got {d2}, expected {}",
                 -w * w * (w * u).sin()
             );
+        }
+    }
+
+    #[test]
+    fn spline_point_weights_match_solve_into_eval_jet() {
+        let xs: Vec<f64> = (0..7).map(|i| 70.0 + 10.0 * f64::from(i)).collect();
+        let ys = [1.2, -0.4, 2.3, 0.7, -1.5, 3.1, 0.9];
+        let plan = NaturalCubicSplinePlan::new(&xs).unwrap();
+        let mut m = vec![0.0; xs.len()];
+        let mut d_prime = vec![0.0; xs.len() - 2];
+        plan.solve_into(&ys, &mut m, &mut d_prime).unwrap();
+
+        let queries = [65.0, 70.0, 74.2, 95.0, 113.7, 130.0, 140.0];
+        let weights = plan.precompute_point_weights(&queries).unwrap();
+
+        for (&x, w) in queries.iter().zip(&weights) {
+            let (v_ref, d1_ref, d2_ref) = plan.eval_jet(&ys, &m, x);
+            let (v_got, d1_got, d2_got) = w.eval_jet(&ys);
+            assert!((v_got - v_ref).abs() < 1e-13, "val mismatch at {x}");
+            assert!((d1_got - d1_ref).abs() < 1e-13, "d1 mismatch at {x}");
+            assert!((d2_got - d2_ref).abs() < 1e-13, "d2 mismatch at {x}");
         }
     }
 }

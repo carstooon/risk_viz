@@ -5,9 +5,85 @@ use crate::{
     DomainError,
     market::{CashDividend, YieldCurve},
     pde::tridiag::ThomasWorkspace,
+    portfolio::RiskMetric,
     types::TailThreshold,
     vol::local_vol::{LocalVolConfig, LocalVolSurface, VolStickyRule},
 };
+
+/// Bitmask selecting which snapshot quantities `record_snapshot` and `solve_problem_with_plan_core`
+/// actually need to compute and store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SnapshotMask(u8);
+
+impl SnapshotMask {
+    pub(crate) const PV: Self = Self(1 << 0);
+    pub(crate) const DELTA: Self = Self(1 << 1);
+    pub(crate) const GAMMA: Self = Self(1 << 2);
+    pub(crate) const THETA: Self = Self(1 << 3);
+    pub(crate) const CHARM: Self = Self(1 << 4);
+    pub(crate) const ALL: Self = Self(0b1_1111);
+
+    #[inline]
+    pub(crate) const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub(crate) const fn has_pv(self) -> bool {
+        (self.0 & Self::PV.0) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_delta(self) -> bool {
+        (self.0 & Self::DELTA.0) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_gamma(self) -> bool {
+        (self.0 & Self::GAMMA.0) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_theta(self) -> bool {
+        (self.0 & Self::THETA.0) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn has_charm(self) -> bool {
+        (self.0 & Self::CHARM.0) != 0
+    }
+
+    pub(crate) fn for_base_metrics(metrics: &[RiskMetric]) -> Self {
+        let mut mask = Self(0);
+        for &m in metrics {
+            match m {
+                RiskMetric::Pv => mask = mask.union(Self::PV),
+                RiskMetric::Delta => mask = mask.union(Self::DELTA),
+                RiskMetric::Gamma => mask = mask.union(Self::GAMMA),
+                RiskMetric::Theta => mask = mask.union(Self::THETA),
+                RiskMetric::Charm => mask = mask.union(Self::CHARM),
+                RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => {}
+            }
+        }
+        mask
+    }
+
+    pub(crate) fn for_vol_fd_metrics(metrics: &[RiskMetric]) -> Self {
+        let mut mask = Self(0);
+        for &m in metrics {
+            match m {
+                RiskMetric::Vega | RiskMetric::Volga => mask = mask.union(Self::PV),
+                RiskMetric::Vanna => mask = mask.union(Self::DELTA),
+                RiskMetric::Pv
+                | RiskMetric::Delta
+                | RiskMetric::Gamma
+                | RiskMetric::Charm
+                | RiskMetric::Theta => {}
+            }
+        }
+        mask
+    }
+}
 
 /// Left-tail convention when mapping `V(S, t_i^-) = V(S_post, t_i^+)` across a discrete
 /// cash dividend `D_i` so spots never become negative.
@@ -312,14 +388,32 @@ impl PdeSnapshotSet {
         self.charm.fill(0.0);
     }
 
-    pub(crate) fn add_scaled(&mut self, other: &Self, scale: f64) {
+    pub(crate) fn add_scaled_masked(&mut self, other: &Self, scale: f64, mask: SnapshotMask) {
         debug_assert_eq!(self.pv.len(), other.pv.len());
-        for i in 0..self.pv.len() {
-            self.pv[i] += scale * other.pv[i];
-            self.delta[i] += scale * other.delta[i];
-            self.gamma[i] += scale * other.gamma[i];
-            self.theta[i] += scale * other.theta[i];
-            self.charm[i] += scale * other.charm[i];
+        if mask.has_pv() {
+            for i in 0..self.pv.len() {
+                self.pv[i] += scale * other.pv[i];
+            }
+        }
+        if mask.has_delta() {
+            for i in 0..self.delta.len() {
+                self.delta[i] += scale * other.delta[i];
+            }
+        }
+        if mask.has_gamma() {
+            for i in 0..self.gamma.len() {
+                self.gamma[i] += scale * other.gamma[i];
+            }
+        }
+        if mask.has_theta() {
+            for i in 0..self.theta.len() {
+                self.theta[i] += scale * other.theta[i];
+            }
+        }
+        if mask.has_charm() {
+            for i in 0..self.charm.len() {
+                self.charm[i] += scale * other.charm[i];
+            }
         }
     }
 }

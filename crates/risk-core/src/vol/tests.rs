@@ -647,7 +647,9 @@ fn frozen_local_vol_geom_matches_time_slice_diffusion_across_vol_shifts_and_rule
     let eq_iv = mkt.vol_surface.clone().unwrap();
     let flat_iv = ImpliedVolSurface::new(eq_iv.atm_curve().clone(), SsviParams::flat());
     let cfg = LocalVolConfig::DEFAULT;
-    let nodes = [0.0, 0.5, 2.0, 4.5, 6.0, 10.0, 75.0, 100.0, 125.0, 180.0, 300.0];
+    let nodes = [
+        0.0, 0.5, 2.0, 4.5, 6.0, 10.0, 75.0, 100.0, 125.0, 180.0, 300.0,
+    ];
     let step_mid_times = [0.005, 0.15, 0.45, 0.95];
     let target_vols = [0.10, 0.20, 0.40];
     let n_int = nodes.len() - 2;
@@ -677,6 +679,76 @@ fn frozen_local_vol_geom_matches_time_slice_diffusion_across_vol_shifts_and_rule
                                 "geom mismatch rule={rule:?} eta={} sigma={sigma} t={t_mid} s={s}: {} vs {expected}",
                                 iv.params().eta(),
                                 out_a[j]
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shared_anchor_geom_matches_time_slice_diffusion_for_all_sticky_rules() {
+    let mkt = reference_local_vol_market().unwrap();
+    let eq_iv = mkt.vol_surface.clone().unwrap();
+    let flat_iv = ImpliedVolSurface::new(eq_iv.atm_curve().clone(), SsviParams::flat());
+    let cfg = LocalVolConfig::DEFAULT;
+    let nodes = [
+        0.0, 0.5, 2.0, 4.5, 6.0, 10.0, 75.0, 100.0, 125.0, 180.0, 300.0,
+    ];
+    let step_mid_times = [0.005, 0.15, 0.45, 0.95];
+    let target_vols = [0.10, 0.20, 0.40];
+    let anchor_spots = [85.0, 100.0, 112.5];
+    let n_int = nodes.len() - 2;
+    let mut out_direct = vec![0.0; n_int];
+    let mut out_mat = vec![0.0; n_int];
+
+    for iv in [&eq_iv, &flat_iv] {
+        for rule in VolStickyRule::ALL {
+            let base_lv = LocalVolSurface::from_market(iv.clone(), &mkt, rule, cfg).unwrap();
+            let shared = base_lv.build_shared_anchor_geom(&nodes, &step_mid_times);
+
+            for &anchor_spot in &anchor_spots {
+                let reanchored = base_lv.reanchor(Spot::new(anchor_spot).unwrap()).unwrap();
+                let y_dup = shared.materialize_anchor_y_dupire(reanchored.scenario_spot().value());
+
+                for &sigma in &target_vols {
+                    let delta = sigma - base_lv.iv_surface().base_atm_vol_raw();
+                    let iv_shifted = base_lv
+                        .iv_surface()
+                        .with_parallel_vol_shift_floored(delta, 1e-3);
+                    let shifted_lv = reanchored.shift_parallel_to_vol(sigma, 1e-3);
+
+                    for (si, &t_mid) in step_mid_times.iter().enumerate() {
+                        shared.eval_step_diffusion_coeffs_for_anchor(
+                            si,
+                            reanchored.scenario_spot().value(),
+                            &iv_shifted,
+                            &mut out_direct,
+                        );
+                        shared.eval_step_diffusion_coeffs_with_y_dupire(
+                            si,
+                            &y_dup,
+                            &iv_shifted,
+                            &mut out_mat,
+                        );
+                        let slice = shifted_lv.time_slice(t_mid);
+                        for j in 0..n_int {
+                            let s = nodes[j + 1];
+                            let expected = slice.diffusion_coeff_at_spot(s);
+                            let tol = 1e-12 * expected.abs().max(1.0);
+                            assert!(
+                                (out_direct[j] - expected).abs() <= tol,
+                                "shared direct mismatch rule={rule:?} eta={} a={anchor_spot} sigma={sigma} t={t_mid} s={s}: {} vs {expected}",
+                                iv.params().eta(),
+                                out_direct[j]
+                            );
+                            assert!(
+                                (out_mat[j] - expected).abs() <= tol,
+                                "shared mat mismatch rule={rule:?} eta={} a={anchor_spot} sigma={sigma} t={t_mid} s={s}: {} vs {expected}",
+                                iv.params().eta(),
+                                out_mat[j]
                             );
                         }
                     }

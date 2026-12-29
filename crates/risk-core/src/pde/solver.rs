@@ -16,14 +16,15 @@ use crate::{
     },
     market::YieldCurve,
     pde::{
-        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace},
-        grid::{SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
+        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
+        grid::{QuerySpotInterp, SpatialGrid, TimeDiscretization, TimeGrid, TimeStep},
         tridiag::{pchip_eval, pchip_slopes, solve_tridiagonal},
     },
-    portfolio::RiskMetric,
+    portfolio::{Greeks, RiskMetric},
+    types::Spot,
     vol::{
         implied::ImpliedVolSurface,
-        local_vol::{FrozenLocalVolGeom, LocalVolSurface},
+        local_vol::{FrozenLocalVolGeom, LocalVolSurface, SharedAnchorGeom},
     },
 };
 
@@ -252,6 +253,7 @@ fn barrier_problems(bar: &BarrierOption) -> BarrierProblems<'_> {
 pub(crate) struct FrozenPdePlan {
     grid: SpatialGrid,
     time_grid: TimeGrid,
+    query_interp: Vec<QuerySpotInterp>,
 }
 
 /// Output target for [`accumulate_instrument_vol_sweep_frozen`].
@@ -260,6 +262,7 @@ pub(crate) enum VolSweepTarget<'a> {
     PvAndDelta {
         pv_grid: &'a mut [f64],
         delta_grid: &'a mut [f64],
+        mask: SnapshotMask,
     },
     /// Accumulate one or more base metrics (`Pv`, `Delta`, `Gamma`, `Charm`, `Theta`) across all
     /// vol rows in a single PDE sweep.
@@ -354,12 +357,7 @@ pub(crate) fn accumulate_instrument_vol_sweep_frozen(
         }
         Instrument::ReverseConvertible(rc) => {
             let embedded = rc.embedded_put();
-            accumulate_instrument_vol_sweep_frozen(
-                &embedded,
-                spec,
-                -qty * rc.put_ratio(),
-                target,
-            )?;
+            accumulate_instrument_vol_sweep_frozen(&embedded, spec, -qty * rc.put_ratio(), target)?;
             // Deterministic bond + coupons have zero vol sensitivity (no effect on PvAndDelta
             // vol differences), but contribute to PV and Theta in BaseMetrics sweeps.
             if let VolSweepTarget::BaseMetrics { metrics, out_grids } = target {
@@ -396,31 +394,46 @@ struct StepRates {
 
 #[derive(Clone, Copy)]
 struct CachedLocalVol<'a> {
-    geom: &'a FrozenLocalVolGeom,
+    source: CachedLocalSource<'a>,
     iv: &'a ImpliedVolSurface,
     base: &'a LocalVolSurface,
+}
+
+#[derive(Clone, Copy)]
+enum CachedLocalSource<'a> {
+    Frozen(&'a FrozenLocalVolGeom),
+    SharedAnchor {
+        geom: &'a SharedAnchorGeom,
+        anchor_spot: f64,
+    },
+    MaterializedAnchor {
+        geom: &'a SharedAnchorGeom,
+        y_dupire: &'a [f64],
+    },
 }
 
 #[derive(Clone, Copy)]
 struct SolveOverrides<'a> {
     step_rates: Option<&'a [StepRates]>,
     lv_cached: Option<CachedLocalVol<'a>>,
-    compute_theta: bool,
+    mask: SnapshotMask,
 }
 
 impl SolveOverrides<'_> {
-    const NONE: Self = Self {
-        step_rates: None,
-        lv_cached: None,
-        compute_theta: true,
-    };
+    const fn with_mask(mask: SnapshotMask) -> Self {
+        Self {
+            step_rates: None,
+            lv_cached: None,
+            mask,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
 enum StepVolSource<'a> {
     Market(PdeVol<'a>),
     CachedLocal {
-        geom: &'a FrozenLocalVolGeom,
+        source: CachedLocalSource<'a>,
         iv: &'a ImpliedVolSurface,
         step_idx: usize,
     },
@@ -454,32 +467,32 @@ struct FrozenSweepRunner<'a> {
     sweep: &'a VolSweepCtx<'a>,
     step_rates: &'a [StepRates],
     lv_geom: Option<&'a FrozenLocalVolGeom>,
-    compute_theta: bool,
+    shifted_ivs: Option<&'a [ImpliedVolSurface]>,
+    mask: SnapshotMask,
 }
 
 impl FrozenSweepRunner<'_> {
     fn solve_row(
         self,
+        row_idx: usize,
         sigma: f64,
         ws: &mut PdeWorkspace,
         buf: &mut PdeSnapshotSet,
     ) -> Result<(), DomainError> {
         let snaps = [0.0];
-        if let (PdeVol::Local { surface, .. }, Some(geom)) =
-            (self.sweep.spec.base_market.vol, self.lv_geom)
-        {
-            let delta = sigma - surface.iv_surface().base_atm_vol_raw();
-            let iv_shifted = surface
-                .iv_surface()
-                .with_parallel_vol_shift_floored(delta, 1e-3);
+        if let (PdeVol::Local { surface, .. }, Some(geom), Some(ivs)) = (
+            self.sweep.spec.base_market.vol,
+            self.lv_geom,
+            self.shifted_ivs,
+        ) {
             let overrides = SolveOverrides {
                 step_rates: Some(self.step_rates),
                 lv_cached: Some(CachedLocalVol {
-                    geom,
-                    iv: &iv_shifted,
+                    source: CachedLocalSource::Frozen(geom),
+                    iv: &ivs[row_idx],
                     base: surface,
                 }),
-                compute_theta: self.compute_theta,
+                mask: self.mask,
             };
             solve_problem_with_plan_core(
                 self.problem,
@@ -499,7 +512,7 @@ impl FrozenSweepRunner<'_> {
             let overrides = SolveOverrides {
                 step_rates: Some(self.step_rates),
                 lv_cached: None,
-                compute_theta: self.compute_theta,
+                mask: self.mask,
             };
             solve_problem_with_plan_core(
                 self.problem,
@@ -513,6 +526,17 @@ impl FrozenSweepRunner<'_> {
             )
         }
     }
+}
+
+pub(crate) fn precompute_shifted_ivs(
+    surface: &LocalVolSurface,
+    vols: &[f64],
+) -> Vec<ImpliedVolSurface> {
+    let base_iv = surface.iv_surface();
+    let base_atm = base_iv.base_atm_vol_raw();
+    vols.iter()
+        .map(|&sigma| base_iv.with_parallel_vol_shift_floored(sigma - base_atm, 1e-3))
+        .collect()
 }
 
 fn precompute_step_rates(plan: &FrozenPdePlan, market: PdeMarket<'_>) -> Vec<StepRates> {
@@ -553,15 +577,16 @@ fn sweep_base_metrics(
     match out_grids {
         [g0] => {
             let m0 = metrics[0];
-            g0.par_chunks_mut(nx)
-                .enumerate()
-                .try_for_each_init(init_buf, |(ws, buf), (row_idx, r0)| {
-                    runner.solve_row(vols[row_idx], ws, buf)?;
+            g0.par_chunks_mut(nx).enumerate().try_for_each_init(
+                init_buf,
+                |(ws, buf), (row_idx, r0)| {
+                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
                     for (ix, cell) in r0.iter_mut().enumerate() {
                         *cell += scale * extract_metric(m0, buf, ix);
                     }
                     Ok(())
-                })
+                },
+            )
         }
         [g0, g1] => {
             let (m0, m1) = (metrics[0], metrics[1]);
@@ -569,7 +594,7 @@ fn sweep_base_metrics(
                 .zip(g1.par_chunks_mut(nx))
                 .enumerate()
                 .try_for_each_init(init_buf, |(ws, buf), (row_idx, (r0, r1))| {
-                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
                     for ix in 0..nx {
                         r0[ix] += scale * extract_metric(m0, buf, ix);
                         r1[ix] += scale * extract_metric(m1, buf, ix);
@@ -584,7 +609,7 @@ fn sweep_base_metrics(
                 .zip(g2.par_chunks_mut(nx))
                 .enumerate()
                 .try_for_each_init(init_buf, |(ws, buf), (row_idx, ((r0, r1), r2))| {
-                    runner.solve_row(vols[row_idx], ws, buf)?;
+                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
                     for ix in 0..nx {
                         r0[ix] += scale * extract_metric(m0, buf, ix);
                         r1[ix] += scale * extract_metric(m1, buf, ix);
@@ -596,7 +621,7 @@ fn sweep_base_metrics(
         _ => {
             let (mut ws, mut buf) = init_buf();
             for (row_idx, &sigma) in vols.iter().enumerate() {
-                runner.solve_row(sigma, &mut ws, &mut buf)?;
+                runner.solve_row(row_idx, sigma, &mut ws, &mut buf)?;
                 let row = row_idx * nx;
                 for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
                     for ix in 0..nx {
@@ -627,9 +652,10 @@ fn sweep_single_problem_frozen(
         sweep.spec.config,
     )?;
 
+    let vols = sweep.spec.vols;
     let step_rates = precompute_step_rates(&plan, sweep.spec.base_market);
-    let lv_geom = match sweep.spec.base_market.vol {
-        PdeVol::Flat(_) => None,
+    let (lv_geom, shifted_ivs) = match sweep.spec.base_market.vol {
+        PdeVol::Flat(_) => (None, None),
         PdeVol::Local { surface, .. } => {
             let step_mid_times: Vec<f64> = plan
                 .time_grid
@@ -637,23 +663,28 @@ fn sweep_single_problem_frozen(
                 .iter()
                 .map(|s| f64::midpoint(s.t_low, s.t_high))
                 .collect();
-            Some(surface.build_frozen_geom(&plan.grid.nodes, &step_mid_times))
+            (
+                Some(surface.build_frozen_geom(&plan.grid.nodes, &step_mid_times)),
+                Some(precompute_shifted_ivs(surface, vols)),
+            )
         }
     };
-    let vols = sweep.spec.vols;
 
     match target {
         VolSweepTarget::PvAndDelta {
             pv_grid,
             delta_grid,
+            mask,
         } => {
+            let mask = *mask;
             let runner = FrozenSweepRunner {
                 problem,
                 plan: &plan,
                 sweep,
                 step_rates: &step_rates,
                 lv_geom: lv_geom.as_ref(),
-                compute_theta: false,
+                shifted_ivs: shifted_ivs.as_deref(),
+                mask,
             };
             let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
             pv_grid
@@ -661,10 +692,16 @@ fn sweep_single_problem_frozen(
                 .zip(delta_grid.par_chunks_mut(nx))
                 .enumerate()
                 .try_for_each_init(init_buf, |(ws, buf), (row_idx, (pv_row, delta_row))| {
-                    runner.solve_row(vols[row_idx], ws, buf)?;
-                    for ix in 0..nx {
-                        pv_row[ix] += scale * buf.pv[ix];
-                        delta_row[ix] += scale * buf.delta[ix];
+                    runner.solve_row(row_idx, vols[row_idx], ws, buf)?;
+                    if mask.has_pv() {
+                        for ix in 0..nx {
+                            pv_row[ix] += scale * buf.pv[ix];
+                        }
+                    }
+                    if mask.has_delta() {
+                        for ix in 0..nx {
+                            delta_row[ix] += scale * buf.delta[ix];
+                        }
                     }
                     Ok(())
                 })
@@ -676,7 +713,8 @@ fn sweep_single_problem_frozen(
                 sweep,
                 step_rates: &step_rates,
                 lv_geom: lv_geom.as_ref(),
-                compute_theta: metrics.contains(&RiskMetric::Theta),
+                shifted_ivs: shifted_ivs.as_deref(),
+                mask: SnapshotMask::for_base_metrics(metrics),
             };
             sweep_base_metrics(runner, vols, nx, scale, metrics, out_grids)
         }
@@ -695,6 +733,7 @@ pub(crate) fn solve_instrument_snapshots(
     query_spots: &[f64],
     snapshot_times: &[f64],
     config: PdeConfig,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
 ) -> Result<PdeSnapshotSet, DomainError> {
     let mut out = PdeSnapshotSet::zeros(query_spots.len(), snapshot_times.len());
@@ -704,6 +743,7 @@ pub(crate) fn solve_instrument_snapshots(
         query_spots,
         snapshot_times,
         config,
+        mask,
         ws,
         &mut out,
     )?;
@@ -711,12 +751,14 @@ pub(crate) fn solve_instrument_snapshots(
 }
 
 /// Same as [`solve_instrument_snapshots`] but writes into an existing `out` buffer to avoid allocations.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_instrument_into(
     instrument: &Instrument,
     market: PdeMarket<'_>,
     query_spots: &[f64],
     snapshot_times: &[f64],
     config: PdeConfig,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) -> Result<(), DomainError> {
@@ -744,6 +786,7 @@ pub(crate) fn solve_instrument_into(
                 market,
                 query_spots,
                 snapshot_times,
+                mask,
                 ws,
                 out,
             )
@@ -771,16 +814,31 @@ pub(crate) fn solve_instrument_into(
                 market,
                 query_spots,
                 snapshot_times,
+                mask,
                 ws,
                 out,
             )
         }
-        Instrument::Barrier(bar) => {
-            solve_barrier_into(bar, market, query_spots, snapshot_times, config, ws, out)
-        }
-        Instrument::ReverseConvertible(rc) => {
-            solve_rc_into(rc, market, query_spots, snapshot_times, config, ws, out)
-        }
+        Instrument::Barrier(bar) => solve_barrier_into(
+            bar,
+            market,
+            query_spots,
+            snapshot_times,
+            config,
+            mask,
+            ws,
+            out,
+        ),
+        Instrument::ReverseConvertible(rc) => solve_rc_into(
+            rc,
+            market,
+            query_spots,
+            snapshot_times,
+            config,
+            mask,
+            ws,
+            out,
+        ),
     }
 }
 
@@ -815,10 +873,34 @@ struct VolBumpQuery<'a> {
     need_volga: bool,
 }
 
+fn make_shared_anchor_overrides<'a>(
+    vol: PdeVol<'a>,
+    step_rates: &'a [StepRates],
+    lv_geom: Option<&'a SharedAnchorGeom>,
+    mask: SnapshotMask,
+) -> SolveOverrides<'a> {
+    SolveOverrides {
+        step_rates: Some(step_rates),
+        lv_cached: match (vol, lv_geom) {
+            (PdeVol::Local { surface, .. }, Some(geom)) => Some(CachedLocalVol {
+                source: CachedLocalSource::SharedAnchor {
+                    geom,
+                    anchor_spot: surface.scenario_spot().value(),
+                },
+                iv: surface.iv_surface(),
+                base: surface,
+            }),
+            _ => None,
+        },
+        mask,
+    }
+}
+
 fn solve_frozen_single_problem(
     problem: &PdeProblem<'_>,
     strike: f64,
     q: &VolBumpQuery<'_>,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
     let plan = build_plan(
@@ -829,34 +911,56 @@ fn solve_frozen_single_problem(
         q.snapshot_times,
         q.config,
     )?;
+    let step_rates = precompute_step_rates(&plan, q.market);
+    let lv_geom = match q.market.vol {
+        PdeVol::Flat(_) => None,
+        PdeVol::Local { surface, .. } => {
+            let step_mid_times: Vec<f64> = plan
+                .time_grid
+                .steps
+                .iter()
+                .map(|s| f64::midpoint(s.t_low, s.t_high))
+                .collect();
+            Some(surface.build_shared_anchor_geom(&plan.grid.nodes, &step_mid_times))
+        }
+    };
+
+    let ov_dn = make_shared_anchor_overrides(q.m_dn.vol, &step_rates, lv_geom.as_ref(), mask);
+    let ov_up = make_shared_anchor_overrides(q.m_up.vol, &step_rates, lv_geom.as_ref(), mask);
+
     let mut out_dn = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
     let mut out_up = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
-    solve_problem_with_plan(
+    solve_problem_with_plan_core(
         problem,
         &plan,
         q.m_dn,
         q.query_spots,
         q.snapshot_times,
+        ov_dn,
         ws,
         &mut out_dn,
     )?;
-    solve_problem_with_plan(
+    solve_problem_with_plan_core(
         problem,
         &plan,
         q.m_up,
         q.query_spots,
         q.snapshot_times,
+        ov_up,
         ws,
         &mut out_up,
     )?;
     let out_mid = if q.need_volga {
+        let ov_mid =
+            make_shared_anchor_overrides(q.market.vol, &step_rates, lv_geom.as_ref(), mask);
         let mut mid = PdeSnapshotSet::zeros(q.query_spots.len(), q.snapshot_times.len());
-        solve_problem_with_plan(
+        solve_problem_with_plan_core(
             problem,
             &plan,
             q.market,
             q.query_spots,
             q.snapshot_times,
+            ov_mid,
             ws,
             &mut mid,
         )?;
@@ -869,6 +973,7 @@ fn solve_frozen_single_problem(
 
 /// Computes `Vega`, `Vanna`, or `Volga` for a single instrument on **frozen spatial and time grids**
 /// sized at `vol + dvol` so grid discretization noise cancels out completely across bumps.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_instrument_vol_bumps(
     instrument: &Instrument,
     market: PdeMarket<'_>,
@@ -876,6 +981,7 @@ pub(crate) fn solve_instrument_vol_bumps(
     snapshot_times: &[f64],
     config: PdeConfig,
     need_volga: bool,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
     let base_atm = market.vol.base_atm_vol();
@@ -939,7 +1045,7 @@ pub(crate) fn solve_instrument_vol_bumps(
                 TerminalPayoff::Vanilla(*option_type, strike.value()),
                 maturity.years(),
             );
-            solve_frozen_single_problem(&problem, strike.value(), &q, ws)
+            solve_frozen_single_problem(&problem, strike.value(), &q, mask, ws)
         }
         Instrument::Digital {
             option_type,
@@ -950,9 +1056,9 @@ pub(crate) fn solve_instrument_vol_bumps(
                 TerminalPayoff::Digital(*option_type, strike.value()),
                 maturity.years(),
             );
-            solve_frozen_single_problem(&problem, strike.value(), &q, ws)
+            solve_frozen_single_problem(&problem, strike.value(), &q, mask, ws)
         }
-        Instrument::Barrier(bar) => solve_barrier_frozen(bar, &q, ws),
+        Instrument::Barrier(bar) => solve_barrier_frozen(bar, &q, mask, ws),
         Instrument::ReverseConvertible(rc) => {
             let embedded = rc.embedded_put();
             let ratio = rc.put_ratio();
@@ -963,6 +1069,7 @@ pub(crate) fn solve_instrument_vol_bumps(
                 snapshot_times,
                 config,
                 need_volga,
+                mask,
                 ws,
             )?;
             // Bond + coupons have zero vol sensitivity, so only the scaled short put contributes.
@@ -1001,12 +1108,14 @@ fn scale_snapshot_set(set: &mut PdeSnapshotSet, scale: f64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_barrier_into(
     bar: &BarrierOption,
     market: PdeMarket<'_>,
     query_spots: &[f64],
     snapshot_times: &[f64],
     config: PdeConfig,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) -> Result<(), DomainError> {
@@ -1020,6 +1129,7 @@ fn solve_barrier_into(
                 market,
                 query_spots,
                 snapshot_times,
+                mask,
                 ws,
                 out,
             )
@@ -1032,6 +1142,7 @@ fn solve_barrier_into(
                 market,
                 query_spots,
                 snapshot_times,
+                mask,
                 ws,
                 out,
             )?;
@@ -1045,11 +1156,12 @@ fn solve_barrier_into(
                 market,
                 query_spots,
                 snapshot_times,
+                mask,
                 ws,
                 &mut sub,
             );
             if res.is_ok() {
-                out.add_scaled(&sub, -1.0);
+                out.add_scaled_masked(&sub, -1.0, mask);
             }
             ws.scratch_sub = sub;
             res
@@ -1060,31 +1172,34 @@ fn solve_barrier_into(
 fn solve_barrier_frozen(
     bar: &BarrierOption,
     q: &VolBumpQuery<'_>,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
 ) -> Result<(PdeSnapshotSet, PdeSnapshotSet, Option<PdeSnapshotSet>), DomainError> {
     let k = bar.strike().value();
     match barrier_problems(bar) {
-        BarrierProblems::KnockOut(problem) => solve_frozen_single_problem(&problem, k, q, ws),
+        BarrierProblems::KnockOut(problem) => solve_frozen_single_problem(&problem, k, q, mask, ws),
         BarrierProblems::KnockIn { vanilla, out_adj } => {
             let (mut out_dn, mut out_up, mut out_mid) =
-                solve_frozen_single_problem(&vanilla, k, q, ws)?;
-            let (o_dn, o_up, o_mid) = solve_frozen_single_problem(&out_adj, k, q, ws)?;
-            out_dn.add_scaled(&o_dn, -1.0);
-            out_up.add_scaled(&o_up, -1.0);
+                solve_frozen_single_problem(&vanilla, k, q, mask, ws)?;
+            let (o_dn, o_up, o_mid) = solve_frozen_single_problem(&out_adj, k, q, mask, ws)?;
+            out_dn.add_scaled_masked(&o_dn, -1.0, mask);
+            out_up.add_scaled_masked(&o_up, -1.0, mask);
             if let (Some(mid), Some(om)) = (&mut out_mid, &o_mid) {
-                mid.add_scaled(om, -1.0);
+                mid.add_scaled_masked(om, -1.0, mask);
             }
             Ok((out_dn, out_up, out_mid))
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_rc_into(
     rc: &ReverseConvertible,
     market: PdeMarket<'_>,
     query_spots: &[f64],
     snapshot_times: &[f64],
     config: PdeConfig,
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) -> Result<(), DomainError> {
@@ -1096,6 +1211,7 @@ fn solve_rc_into(
         query_spots,
         snapshot_times,
         config,
+        mask,
         ws,
         out,
     )?;
@@ -1106,9 +1222,15 @@ fn solve_rc_into(
     for (snap_idx, &t_snap) in snapshot_times.iter().enumerate() {
         let (bond_pv, bond_theta) = rc.bond_pv_theta_at(market.discount_curve, t_snap);
         let row_start = snap_idx * n_spots;
-        for ix in 0..n_spots {
-            out.pv[row_start + ix] += bond_pv;
-            out.theta[row_start + ix] += bond_theta;
+        if mask.has_pv() {
+            for ix in 0..n_spots {
+                out.pv[row_start + ix] += bond_pv;
+            }
+        }
+        if mask.has_theta() {
+            for ix in 0..n_spots {
+                out.theta[row_start + ix] += bond_theta;
+            }
         }
     }
     Ok(())
@@ -1180,15 +1302,22 @@ fn build_plan(
         },
     )?;
 
-    Ok(FrozenPdePlan { grid, time_grid })
+    let query_interp = grid.build_query_interp(query_spots);
+    Ok(FrozenPdePlan {
+        grid,
+        time_grid,
+        query_interp,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_problem_with_plan(
     problem: &PdeProblem<'_>,
     plan: &FrozenPdePlan,
     market: PdeMarket<'_>,
     query_spots: &[f64],
     snapshot_times: &[f64],
+    mask: SnapshotMask,
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) -> Result<(), DomainError> {
@@ -1198,13 +1327,13 @@ fn solve_problem_with_plan(
         market,
         query_spots,
         snapshot_times,
-        SolveOverrides::NONE,
+        SolveOverrides::with_mask(mask),
         ws,
         out,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn solve_problem_with_plan_core(
     problem: &PdeProblem<'_>,
     plan: &FrozenPdePlan,
@@ -1242,14 +1371,16 @@ fn solve_problem_with_plan_core(
         tg,
         market,
         snap_vol,
-        overrides.compute_theta,
+        overrides.mask,
         query_spots,
+        &plan.query_interp,
         ws,
         out,
     );
 
     let mut has_prev = false;
     let mut t_prev = problem.maturity;
+    let track_charm = overrides.mask.has_charm();
 
     for (step_idx, step) in tg.steps.iter().enumerate() {
         let dt = step.t_high - step.t_low;
@@ -1259,7 +1390,7 @@ fn solve_problem_with_plan_core(
         let rates = overrides.step_rates.map(|sr| sr[step_idx]);
         let vol_src = match overrides.lv_cached {
             Some(cached) => StepVolSource::CachedLocal {
-                geom: cached.geom,
+                source: cached.source,
                 iv: cached.iv,
                 step_idx,
             },
@@ -1267,9 +1398,10 @@ fn solve_problem_with_plan_core(
         };
         assemble_tridiag_step_with(problem, grid, market, *step, rates, vol_src, ws);
 
-        let need_charm_prev = step
-            .end_knot
-            .is_some_and(|ki| !tg.knots[ki].snapshot_indices.is_empty());
+        let need_charm_prev = track_charm
+            && step
+                .end_knot
+                .is_some_and(|ki| !tg.knots[ki].snapshot_indices.is_empty());
         if need_charm_prev {
             grid.compute_delta(&ws.v_curr[..n], &mut ws.delta_prev[..n]);
             has_prev = true;
@@ -1290,11 +1422,12 @@ fn solve_problem_with_plan_core(
             let knot = &tg.knots[knot_idx];
             let jumped = apply_knot_events(problem, grid, knot, market, ws);
             if !knot.snapshot_indices.is_empty() {
-                let prev_time = if has_prev && !jumped && (t_prev - knot.time) > TIME_TOL {
-                    Some(t_prev)
-                } else {
-                    None
-                };
+                let prev_time =
+                    if track_charm && has_prev && !jumped && (t_prev - knot.time) > TIME_TOL {
+                        Some(t_prev)
+                    } else {
+                        None
+                    };
                 for &snap_idx in &knot.snapshot_indices {
                     record_snapshot(
                         problem,
@@ -1305,9 +1438,10 @@ fn solve_problem_with_plan_core(
                             t_snap: knot.time,
                             prev_time,
                             snap_idx,
-                            compute_theta: overrides.compute_theta,
+                            mask: overrides.mask,
                         },
                         query_spots,
+                        &plan.query_interp,
                         ws,
                         out,
                     );
@@ -1329,8 +1463,9 @@ fn initialize_terminal_state(
     tg: &TimeGrid,
     market: PdeMarket<'_>,
     snap_vol: SnapshotVol<'_>,
-    compute_theta: bool,
+    mask: SnapshotMask,
     query_spots: &[f64],
+    query_interp: &[QuerySpotInterp],
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) {
@@ -1367,9 +1502,10 @@ fn initialize_terminal_state(
                     t_snap: problem.maturity,
                     prev_time: None,
                     snap_idx,
-                    compute_theta,
+                    mask,
                 },
                 query_spots,
+                query_interp,
                 ws,
                 out,
             );
@@ -1377,6 +1513,7 @@ fn initialize_terminal_state(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn assemble_tridiag_step_with(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
@@ -1446,8 +1583,32 @@ fn assemble_tridiag_step_with(
                 fill_interior_node(i, s, a, b, r_bar, t_dt, omt_dt, grid, ws);
             }
         }
-        StepVolSource::CachedLocal { geom, iv, step_idx } => {
-            geom.eval_step_diffusion_coeffs(step_idx, iv, &mut ws.diff_a[..n - 2]);
+        StepVolSource::CachedLocal {
+            source,
+            iv,
+            step_idx,
+        } => {
+            match source {
+                CachedLocalSource::Frozen(geom) => {
+                    geom.eval_step_diffusion_coeffs(step_idx, iv, &mut ws.diff_a[..n - 2]);
+                }
+                CachedLocalSource::SharedAnchor { geom, anchor_spot } => {
+                    geom.eval_step_diffusion_coeffs_for_anchor(
+                        step_idx,
+                        anchor_spot,
+                        iv,
+                        &mut ws.diff_a[..n - 2],
+                    );
+                }
+                CachedLocalSource::MaterializedAnchor { geom, y_dupire } => {
+                    geom.eval_step_diffusion_coeffs_with_y_dupire(
+                        step_idx,
+                        y_dupire,
+                        iv,
+                        &mut ws.diff_a[..n - 2],
+                    );
+                }
+            }
             for j in 0..n - 2 {
                 let i = j + 1;
                 let s = grid.nodes[i];
@@ -1609,10 +1770,10 @@ struct SnapshotMeta {
     t_snap: f64,
     prev_time: Option<f64>,
     snap_idx: usize,
-    compute_theta: bool,
+    mask: SnapshotMask,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn record_snapshot(
     problem: &PdeProblem<'_>,
     grid: &SpatialGrid,
@@ -1620,40 +1781,55 @@ fn record_snapshot(
     snap_vol: SnapshotVol<'_>,
     meta: SnapshotMeta,
     query_spots: &[f64],
+    query_interp: &[QuerySpotInterp],
     ws: &mut PdeWorkspace,
     out: &mut PdeSnapshotSet,
 ) {
     let t_snap = meta.t_snap;
     let prev_time = meta.prev_time;
     let snap_idx = meta.snap_idx;
+    let mask = meta.mask;
     let n = grid.len();
     let n_spots = query_spots.len();
     let row = snap_idx * n_spots;
 
+    let need_theta = mask.has_theta();
+    let need_charm = mask.has_charm();
+    let need_pv = mask.has_pv() || need_theta;
+    let need_delta = mask.has_delta() || need_theta || need_charm;
+    let need_gamma = mask.has_gamma() || need_theta;
+
     // Special exact handling right at expiry T (delta/gamma/theta/charm zero).
     if problem.maturity - t_snap <= TIME_TOL {
-        for (ix, &s) in query_spots.iter().enumerate() {
-            let val = if let Some(bar) = problem.barrier
-                && bar.monitored_at_expiry
-                && bar.is_knocked(s)
-            {
-                bar.rebate
-            } else {
-                problem.payoff.point_value(s)
-            };
-            out.pv[row + ix] = val;
+        if need_pv {
+            for (ix, &s) in query_spots.iter().enumerate() {
+                let val = if let Some(bar) = problem.barrier
+                    && bar.monitored_at_expiry
+                    && bar.is_knocked(s)
+                {
+                    bar.rebate
+                } else {
+                    problem.payoff.point_value(s)
+                };
+                out.pv[row + ix] = val;
+            }
         }
         return;
     }
 
-    grid.compute_delta(&ws.v_curr[..n], &mut ws.delta_curr[..n]);
-    grid.compute_gamma(&ws.v_curr[..n], &mut ws.gamma_curr[..n]);
-
+    if need_delta {
+        grid.compute_delta(&ws.v_curr[..n], &mut ws.delta_curr[..n]);
+    }
+    if need_gamma {
+        grid.compute_gamma(&ws.v_curr[..n], &mut ws.gamma_curr[..n]);
+    }
     // Use monotone PCHIP for PV interpolation (prevents overshoots near barrier/digital cliffs)
     // and linear interpolation for finite-difference derivatives.
-    pchip_slopes(&grid.nodes[..n], &ws.v_curr[..n], &mut ws.slopes[..n]);
+    if need_pv {
+        pchip_slopes(&grid.nodes[..n], &ws.v_curr[..n], &mut ws.slopes[..n]);
+    }
 
-    let (r, drift_rate, lv_slice) = if meta.compute_theta {
+    let (r, drift_rate, lv_slice) = if need_theta {
         let r = market.discount_curve.forward_rate_raw(t_snap);
         let q = market.borrow_curve.forward_rate_raw(t_snap);
         let lv_slice = match snap_vol {
@@ -1666,23 +1842,46 @@ fn record_snapshot(
         (0.0, 0.0, None)
     };
 
-    for (ix, &s) in query_spots.iter().enumerate() {
+    for (ix, (&s, &interp)) in query_spots.iter().zip(query_interp).enumerate() {
         if let Some(bar) = problem.barrier
             && bar.is_continuous
             && bar.is_knocked(s)
         {
-            out.pv[row + ix] = bar.rebate_pv(t_snap, problem.maturity, market.discount_curve);
-            if meta.compute_theta {
+            if mask.has_pv() {
+                out.pv[row + ix] = bar.rebate_pv(t_snap, problem.maturity, market.discount_curve);
+            }
+            if need_theta {
                 out.theta[row + ix] =
                     bar.rebate_theta(t_snap, problem.maturity, market.discount_curve);
             }
             continue;
         }
 
-        let pv = pchip_eval(&grid.nodes[..n], &ws.v_curr[..n], &ws.slopes[..n], s);
-        let delta = grid.interp_linear(&ws.delta_curr[..n], s);
-        let gamma = grid.interp_linear(&ws.gamma_curr[..n], s);
-        let theta = if meta.compute_theta {
+        let pv = if need_pv {
+            interp.eval_pchip(&ws.v_curr[..n], &ws.slopes[..n])
+        } else {
+            0.0
+        };
+        let delta = if need_delta {
+            interp.eval_linear(&ws.delta_curr[..n])
+        } else {
+            0.0
+        };
+        let gamma = if need_gamma {
+            interp.eval_linear(&ws.gamma_curr[..n])
+        } else {
+            0.0
+        };
+        if mask.has_pv() {
+            out.pv[row + ix] = pv;
+        }
+        if mask.has_delta() {
+            out.delta[row + ix] = delta;
+        }
+        if mask.has_gamma() {
+            out.gamma[row + ix] = gamma;
+        }
+        if need_theta {
             let half_sigma_sq_s_sq = match (snap_vol, lv_slice.as_ref()) {
                 (SnapshotVol::Market(PdeVol::Flat(sigma)), _) => 0.5 * sigma * sigma * s * s,
                 (_, Some(slice)) => slice.diffusion_coeff_at_spot(s),
@@ -1692,20 +1891,14 @@ fn record_snapshot(
                 (SnapshotVol::ShiftedLocal { .. }, None) => 0.0,
             };
             // PDE identity: dV/dt = r * V - (r - q) * S * Delta - 0.5 * sigma^2 * S^2 * Gamma
-            r * pv - drift_rate * s * delta - half_sigma_sq_s_sq * gamma
-        } else {
-            0.0
-        };
-        let charm = prev_time.map_or(0.0, |tp| {
-            let d_prev = grid.interp_linear(&ws.delta_prev[..n], s);
-            (d_prev - delta) / (tp - t_snap)
-        });
-
-        out.pv[row + ix] = pv;
-        out.delta[row + ix] = delta;
-        out.gamma[row + ix] = gamma;
-        out.theta[row + ix] = theta;
-        out.charm[row + ix] = charm;
+            out.theta[row + ix] = r * pv - drift_rate * s * delta - half_sigma_sq_s_sq * gamma;
+        }
+        if need_charm {
+            out.charm[row + ix] = prev_time.map_or(0.0, |tp| {
+                let d_prev = interp.eval_linear(&ws.delta_prev[..n]);
+                (d_prev - delta) / (tp - t_snap)
+            });
+        }
     }
 }
 
@@ -1745,4 +1938,1006 @@ fn fill_interior_node(
     ws.rhs[i] = omt_dt * alpha * ws.v_curr[i - 1]
         + (1.0 + omt_dt * beta) * ws.v_curr[i]
         + omt_dt * gamma * ws.v_curr[i + 1];
+}
+
+// ============================================================================
+// Flat multi-anchor SpotVsVol sweep
+// ============================================================================
+
+/// Flat multi-anchor output target with layout `grid[(anchor_idx * ny + vol_idx) * nx + spot_idx]`.
+pub(crate) enum MultiAnchorSweepTarget<'a> {
+    PvAndDelta {
+        pv_grids: &'a mut [f64],
+        delta_grids: &'a mut [f64],
+        mask: SnapshotMask,
+    },
+    BaseMetrics {
+        metrics: &'a [RiskMetric],
+        out_grids: &'a mut [Vec<f64>],
+    },
+}
+
+/// Shared parameters for [`accumulate_instrument_vol_sweep_multi_anchor`].
+#[derive(Clone, Copy)]
+pub(crate) struct MultiAnchorSweepSpec<'a> {
+    pub(crate) base_market: PdeMarket<'a>,
+    pub(crate) base_lv: &'a LocalVolSurface,
+    pub(crate) anchor_lvs: &'a [LocalVolSurface],
+    pub(crate) vols: &'a [f64],
+    pub(crate) shifted_ivs: &'a [ImpliedVolSurface],
+    pub(crate) query_spots: &'a [f64],
+    pub(crate) config: PdeConfig,
+}
+
+/// Evaluates an [`Instrument`] across ALL `(anchor, vol)` rows in a single flat Rayon sweep,
+/// building [`FrozenPdePlan`], `StepRates`, and [`SharedAnchorGeom`] exactly once per problem.
+pub(crate) fn accumulate_instrument_vol_sweep_multi_anchor(
+    instrument: &Instrument,
+    spec: MultiAnchorSweepSpec<'_>,
+    qty: f64,
+    target: &mut MultiAnchorSweepTarget<'_>,
+) -> Result<(), DomainError> {
+    if spec.vols.is_empty() || spec.anchor_lvs.is_empty() {
+        return Ok(());
+    }
+    let max_vol = spec
+        .vols
+        .iter()
+        .copied()
+        .fold(spec.base_market.vol.ref_vol(), f64::max);
+    let base_atm = spec.base_lv.iv_surface().base_atm_vol_raw();
+    let max_ref_vol = spec.base_lv.representative_vol() + (max_vol - base_atm).max(0.0);
+    let m_max = PdeMarket {
+        vol: PdeVol::Flat(max_ref_vol),
+        ..spec.base_market
+    };
+
+    match instrument {
+        Instrument::Vanilla {
+            option_type,
+            strike,
+            maturity,
+        } => {
+            let problem = plain_problem(
+                TerminalPayoff::Vanilla(*option_type, strike.value()),
+                maturity.years(),
+            );
+            sweep_problem_multi_anchor(&problem, strike.value(), m_max, spec, qty, target)
+        }
+        Instrument::Digital {
+            option_type,
+            strike,
+            maturity,
+        } => {
+            let problem = plain_problem(
+                TerminalPayoff::Digital(*option_type, strike.value()),
+                maturity.years(),
+            );
+            sweep_problem_multi_anchor(&problem, strike.value(), m_max, spec, qty, target)
+        }
+        Instrument::Barrier(bar) => {
+            let k = bar.strike().value();
+            match barrier_problems(bar) {
+                BarrierProblems::KnockOut(problem) => {
+                    sweep_problem_multi_anchor(&problem, k, m_max, spec, qty, target)
+                }
+                BarrierProblems::KnockIn { vanilla, out_adj } => {
+                    sweep_problem_multi_anchor(&vanilla, k, m_max, spec, qty, target)?;
+                    sweep_problem_multi_anchor(&out_adj, k, m_max, spec, -qty, target)
+                }
+            }
+        }
+        Instrument::ReverseConvertible(rc) => {
+            let embedded = rc.embedded_put();
+            accumulate_instrument_vol_sweep_multi_anchor(
+                &embedded,
+                spec,
+                -qty * rc.put_ratio(),
+                target,
+            )
+        }
+    }
+}
+
+struct MultiAnchorRowCtx<'a> {
+    problem: &'a PdeProblem<'a>,
+    plan: &'a FrozenPdePlan,
+    spec: MultiAnchorSweepSpec<'a>,
+    step_rates: &'a [StepRates],
+    shared_geom: &'a SharedAnchorGeom,
+    anchor_y_dupires: &'a [Vec<f64>],
+    mask: SnapshotMask,
+}
+
+impl MultiAnchorRowCtx<'_> {
+    fn solve_row(
+        &self,
+        global_row: usize,
+        ws: &mut PdeWorkspace,
+        buf: &mut PdeSnapshotSet,
+    ) -> Result<(), DomainError> {
+        let ny = self.spec.vols.len();
+        let anchor_idx = global_row / ny;
+        let vol_idx = global_row % ny;
+        let snaps = [0.0];
+        let overrides = SolveOverrides {
+            step_rates: Some(self.step_rates),
+            lv_cached: Some(CachedLocalVol {
+                source: CachedLocalSource::MaterializedAnchor {
+                    geom: self.shared_geom,
+                    y_dupire: &self.anchor_y_dupires[anchor_idx],
+                },
+                iv: &self.spec.shifted_ivs[vol_idx],
+                base: &self.spec.anchor_lvs[anchor_idx],
+            }),
+            mask: self.mask,
+        };
+        solve_problem_with_plan_core(
+            self.problem,
+            self.plan,
+            self.spec.base_market,
+            self.spec.query_spots,
+            &snaps,
+            overrides,
+            ws,
+            buf,
+        )
+    }
+}
+
+fn sweep_problem_multi_anchor(
+    problem: &PdeProblem<'_>,
+    strike: f64,
+    m_max: PdeMarket<'_>,
+    spec: MultiAnchorSweepSpec<'_>,
+    scale: f64,
+    target: &mut MultiAnchorSweepTarget<'_>,
+) -> Result<(), DomainError> {
+    let snaps = [0.0];
+    let nx = spec.query_spots.len();
+    let plan = build_plan(
+        problem,
+        strike,
+        m_max,
+        spec.query_spots,
+        &snaps,
+        spec.config,
+    )?;
+    let step_rates = precompute_step_rates(&plan, spec.base_market);
+    let step_mid_times: Vec<f64> = plan
+        .time_grid
+        .steps
+        .iter()
+        .map(|s| f64::midpoint(s.t_low, s.t_high))
+        .collect();
+    let shared_geom = spec
+        .base_lv
+        .build_shared_anchor_geom(&plan.grid.nodes, &step_mid_times);
+    let anchor_y_dupires: Vec<Vec<f64>> = spec
+        .anchor_lvs
+        .iter()
+        .map(|lv_a| shared_geom.materialize_anchor_y_dupire(lv_a.scenario_spot().value()))
+        .collect();
+
+    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+    match target {
+        MultiAnchorSweepTarget::PvAndDelta {
+            pv_grids,
+            delta_grids,
+            mask,
+        } => {
+            let mask = *mask;
+            let ctx = MultiAnchorRowCtx {
+                problem,
+                plan: &plan,
+                spec,
+                step_rates: &step_rates,
+                shared_geom: &shared_geom,
+                anchor_y_dupires: &anchor_y_dupires,
+                mask,
+            };
+            pv_grids
+                .par_chunks_mut(nx)
+                .zip(delta_grids.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (global_row, (pv_row, delta_row))| {
+                    ctx.solve_row(global_row, ws, buf)?;
+                    if mask.has_pv() {
+                        for ix in 0..nx {
+                            pv_row[ix] += scale * buf.pv[ix];
+                        }
+                    }
+                    if mask.has_delta() {
+                        for ix in 0..nx {
+                            delta_row[ix] += scale * buf.delta[ix];
+                        }
+                    }
+                    Ok(())
+                })
+        }
+        MultiAnchorSweepTarget::BaseMetrics { metrics, out_grids } => {
+            let ctx = MultiAnchorRowCtx {
+                problem,
+                plan: &plan,
+                spec,
+                step_rates: &step_rates,
+                shared_geom: &shared_geom,
+                anchor_y_dupires: &anchor_y_dupires,
+                mask: SnapshotMask::for_base_metrics(metrics),
+            };
+            sweep_multi_anchor_base(&ctx, nx, scale, metrics, out_grids)
+        }
+    }
+}
+
+fn sweep_multi_anchor_base(
+    ctx: &MultiAnchorRowCtx<'_>,
+    nx: usize,
+    scale: f64,
+    metrics: &[RiskMetric],
+    out_grids: &mut [Vec<f64>],
+) -> Result<(), DomainError> {
+    let init_buf = || (PdeWorkspace::new(), PdeSnapshotSet::zeros(nx, 1));
+    match out_grids {
+        [g0] => {
+            let m0 = metrics[0];
+            g0.par_chunks_mut(nx).enumerate().try_for_each_init(
+                init_buf,
+                |(ws, buf), (global_row, r0)| {
+                    ctx.solve_row(global_row, ws, buf)?;
+                    for (ix, cell) in r0.iter_mut().enumerate() {
+                        *cell += scale * extract_metric(m0, buf, ix);
+                    }
+                    Ok(())
+                },
+            )
+        }
+        [g0, g1] => {
+            let (m0, m1) = (metrics[0], metrics[1]);
+            g0.par_chunks_mut(nx)
+                .zip(g1.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (global_row, (r0, r1))| {
+                    ctx.solve_row(global_row, ws, buf)?;
+                    for ix in 0..nx {
+                        r0[ix] += scale * extract_metric(m0, buf, ix);
+                        r1[ix] += scale * extract_metric(m1, buf, ix);
+                    }
+                    Ok(())
+                })
+        }
+        [g0, g1, g2] => {
+            let (m0, m1, m2) = (metrics[0], metrics[1], metrics[2]);
+            g0.par_chunks_mut(nx)
+                .zip(g1.par_chunks_mut(nx))
+                .zip(g2.par_chunks_mut(nx))
+                .enumerate()
+                .try_for_each_init(init_buf, |(ws, buf), (global_row, ((r0, r1), r2))| {
+                    ctx.solve_row(global_row, ws, buf)?;
+                    for ix in 0..nx {
+                        r0[ix] += scale * extract_metric(m0, buf, ix);
+                        r1[ix] += scale * extract_metric(m1, buf, ix);
+                        r2[ix] += scale * extract_metric(m2, buf, ix);
+                    }
+                    Ok(())
+                })
+        }
+        _ => {
+            let (mut ws, mut buf) = init_buf();
+            let n_rows = ctx.spec.anchor_lvs.len() * ctx.spec.vols.len();
+            for global_row in 0..n_rows {
+                ctx.solve_row(global_row, &mut ws, &mut buf)?;
+                let row = global_row * nx;
+                for (&metric, out_grid) in metrics.iter().zip(out_grids.iter_mut()) {
+                    for ix in 0..nx {
+                        out_grid[row + ix] += scale * extract_metric(metric, &buf, ix);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+// ============================================================================
+// Flat multi-anchor SpotVsTime sweep
+// ============================================================================
+
+struct ExpandedProblem<'a> {
+    problem: PdeProblem<'a>,
+    strike: f64,
+    scale: f64,
+}
+
+fn expand_instrument_problems<'a>(
+    inst: &'a Instrument,
+    qty: f64,
+    out: &mut Vec<ExpandedProblem<'a>>,
+) {
+    match inst {
+        Instrument::Vanilla {
+            option_type,
+            strike,
+            maturity,
+        } => {
+            out.push(ExpandedProblem {
+                problem: plain_problem(
+                    TerminalPayoff::Vanilla(*option_type, strike.value()),
+                    maturity.years(),
+                ),
+                strike: strike.value(),
+                scale: qty,
+            });
+        }
+        Instrument::Digital {
+            option_type,
+            strike,
+            maturity,
+        } => {
+            out.push(ExpandedProblem {
+                problem: plain_problem(
+                    TerminalPayoff::Digital(*option_type, strike.value()),
+                    maturity.years(),
+                ),
+                strike: strike.value(),
+                scale: qty,
+            });
+        }
+        Instrument::Barrier(bar) => {
+            let k = bar.strike().value();
+            match barrier_problems(bar) {
+                BarrierProblems::KnockOut(problem) => {
+                    out.push(ExpandedProblem {
+                        problem,
+                        strike: k,
+                        scale: qty,
+                    });
+                }
+                BarrierProblems::KnockIn { vanilla, out_adj } => {
+                    out.push(ExpandedProblem {
+                        problem: vanilla,
+                        strike: k,
+                        scale: qty,
+                    });
+                    out.push(ExpandedProblem {
+                        problem: out_adj,
+                        strike: k,
+                        scale: -qty,
+                    });
+                }
+            }
+        }
+        Instrument::ReverseConvertible(_) => {
+            // Callers pre-expand ReverseConvertible into its embedded put plus deterministic bond.
+        }
+    }
+}
+
+struct TimeProblemPlan<'a> {
+    problem: PdeProblem<'a>,
+    scale: f64,
+    live_indices: Vec<usize>,
+    live_times: Vec<f64>,
+    plan: FrozenPdePlan,
+    step_rates: Vec<StepRates>,
+    shared_geom: SharedAnchorGeom,
+}
+
+struct TimeJobResult {
+    a_idx: usize,
+    p_idx: usize,
+    b_idx: usize,
+    pv: Vec<f64>,
+    delta: Vec<f64>,
+    gamma: Vec<f64>,
+    theta: Vec<f64>,
+    charm: Vec<f64>,
+}
+
+/// Evaluates all live option problems across `(anchor_lvs, times)` in a single flat Rayon pass,
+/// returning `per_anchor[anchor_idx][metric_slot][iy * nx + ix]`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn solve_time_surface_sticky_anchors(
+    positions: &[crate::instrument::Position],
+    base_market: PdeMarket<'_>,
+    base_lv: &LocalVolSurface,
+    anchor_lvs: &[LocalVolSurface],
+    spots: &[f64],
+    times: &[f64],
+    metrics: &[RiskMetric],
+    config: PdeConfig,
+) -> Result<Vec<Vec<Vec<f64>>>, DomainError> {
+    let nx = spots.len();
+    let ny = times.len();
+    let total_cells = nx * ny;
+    let m_count = anchor_lvs.len();
+
+    let need_vol_fd = metrics
+        .iter()
+        .any(|m| matches!(m, RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga));
+    let need_volga = metrics.contains(&RiskMetric::Volga);
+    let mask = if need_vol_fd {
+        SnapshotMask::for_vol_fd_metrics(metrics)
+    } else {
+        SnapshotMask::for_base_metrics(metrics)
+    };
+
+    let base_atm = base_lv.iv_surface().base_atm_vol_raw();
+    let dvol = effective_vol_bump(base_atm);
+    let iv_dn = base_lv
+        .iv_surface()
+        .with_parallel_vol_shift_floored(-dvol, 1e-4);
+    let iv_up = base_lv
+        .iv_surface()
+        .with_parallel_vol_shift_floored(dvol, 1e-4);
+    let ref_vol = base_lv.representative_vol();
+    let plan_market = PdeMarket {
+        vol: PdeVol::Flat(if need_vol_fd { ref_vol + dvol } else { ref_vol }),
+        ..base_market
+    };
+
+    // Materialize embedded puts for ReverseConvertibles so all PdeProblems share one lifetime.
+    let mut rc_puts: Vec<(Instrument, f64)> = Vec::new();
+    let mut expanded_specs: Vec<(usize, bool, f64)> = Vec::new();
+    for (pi, pos) in positions.iter().enumerate() {
+        match pos.instrument() {
+            Instrument::ReverseConvertible(rc) => {
+                rc_puts.push((rc.embedded_put(), -pos.quantity() * rc.put_ratio()));
+                expanded_specs.push((rc_puts.len() - 1, true, 0.0));
+            }
+            Instrument::Vanilla { .. } | Instrument::Digital { .. } | Instrument::Barrier(_) => {
+                expanded_specs.push((pi, false, pos.quantity()));
+            }
+        }
+    }
+
+    let mut raw_problems: Vec<ExpandedProblem<'_>> = Vec::with_capacity(positions.len() + 2);
+    for &(idx, is_rc, qty) in &expanded_specs {
+        if is_rc {
+            let (ref put_inst, put_qty) = rc_puts[idx];
+            expand_instrument_problems(put_inst, put_qty, &mut raw_problems);
+        } else {
+            expand_instrument_problems(positions[idx].instrument(), qty, &mut raw_problems);
+        }
+    }
+
+    let mut plans: Vec<TimeProblemPlan<'_>> = Vec::with_capacity(raw_problems.len());
+    for ep in raw_problems {
+        let mat = ep.problem.maturity;
+        let mut live_indices = Vec::with_capacity(ny);
+        let mut live_times = Vec::with_capacity(ny);
+        for (iy, &t) in times.iter().enumerate() {
+            if t <= mat + TIME_TOL {
+                live_indices.push(iy);
+                live_times.push(t.min(mat));
+            }
+        }
+        if live_times.is_empty() {
+            continue;
+        }
+        let plan = build_plan(
+            &ep.problem,
+            ep.strike,
+            plan_market,
+            spots,
+            &live_times,
+            config,
+        )?;
+        let step_rates = precompute_step_rates(&plan, base_market);
+        let step_mid_times: Vec<f64> = plan
+            .time_grid
+            .steps
+            .iter()
+            .map(|s| f64::midpoint(s.t_low, s.t_high))
+            .collect();
+        let shared_geom = base_lv.build_shared_anchor_geom(&plan.grid.nodes, &step_mid_times);
+        plans.push(TimeProblemPlan {
+            problem: ep.problem,
+            scale: ep.scale,
+            live_indices,
+            live_times,
+            plan,
+            step_rates,
+            shared_geom,
+        });
+    }
+
+    let n_probs = plans.len();
+    let mut per_anchor = vec![vec![vec![0.0_f64; total_cells]; metrics.len()]; m_count];
+    if n_probs == 0 {
+        return Ok(per_anchor);
+    }
+
+    // Flat task list: `(anchor_idx, problem_idx, bump_idx)` where `bump_idx` is 0=dn, 1=up, 2=mid
+    // when `need_vol_fd` is true (or always 0 for base metrics).
+    let n_bumps = if need_vol_fd {
+        if need_volga { 3 } else { 2 }
+    } else {
+        1
+    };
+    let mut jobs = Vec::with_capacity(m_count * n_probs * n_bumps);
+    for a_idx in 0..m_count {
+        for p_idx in 0..n_probs {
+            for b_idx in 0..n_bumps {
+                jobs.push((a_idx, p_idx, b_idx));
+            }
+        }
+    }
+
+    let need_pv_buf = mask.has_pv();
+    let need_delta_buf = mask.has_delta();
+    let need_gamma_buf = mask.has_gamma();
+    let need_theta_buf = mask.has_theta();
+    let need_charm_buf = mask.has_charm();
+
+    let results: Vec<TimeJobResult> = jobs
+        .par_iter()
+        .map_init(
+            || (PdeWorkspace::new(), PdeSnapshotSet::default()),
+            |(ws, buf), &(a_idx, p_idx, b_idx)| {
+                let tp = &plans[p_idx];
+                let lv_a = &anchor_lvs[a_idx];
+                let iv_ref = if need_vol_fd {
+                    match b_idx {
+                        0 => &iv_dn,
+                        1 => &iv_up,
+                        _ => base_lv.iv_surface(),
+                    }
+                } else {
+                    base_lv.iv_surface()
+                };
+                let overrides = SolveOverrides {
+                    step_rates: Some(&tp.step_rates),
+                    lv_cached: Some(CachedLocalVol {
+                        source: CachedLocalSource::SharedAnchor {
+                            geom: &tp.shared_geom,
+                            anchor_spot: lv_a.scenario_spot().value(),
+                        },
+                        iv: iv_ref,
+                        base: lv_a,
+                    }),
+                    mask,
+                };
+                solve_problem_with_plan_core(
+                    &tp.problem,
+                    &tp.plan,
+                    base_market,
+                    spots,
+                    &tp.live_times,
+                    overrides,
+                    ws,
+                    buf,
+                )?;
+                let n_live = tp.live_times.len() * nx;
+                Ok(TimeJobResult {
+                    a_idx,
+                    p_idx,
+                    b_idx,
+                    pv: if need_pv_buf {
+                        buf.pv[..n_live].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    delta: if need_delta_buf {
+                        buf.delta[..n_live].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    gamma: if need_gamma_buf {
+                        buf.gamma[..n_live].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    theta: if need_theta_buf {
+                        buf.theta[..n_live].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    charm: if need_charm_buf {
+                        buf.charm[..n_live].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                })
+            },
+        )
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    if need_vol_fd {
+        let mut by_ap: Vec<Vec<[Option<&TimeJobResult>; 3]>> =
+            vec![vec![[None; 3]; n_probs]; m_count];
+        for r in &results {
+            by_ap[r.a_idx][r.p_idx][r.b_idx] = Some(r);
+        }
+        let inv_2dv = 1.0 / (2.0 * dvol);
+        let inv_dv2 = 1.0 / (dvol * dvol);
+        for (a_idx, anchor_slots) in per_anchor.iter_mut().enumerate() {
+            for (p_idx, tp) in plans.iter().enumerate() {
+                let (Some(dn), Some(up)) = (by_ap[a_idx][p_idx][0], by_ap[a_idx][p_idx][1]) else {
+                    continue;
+                };
+                let mid = by_ap[a_idx][p_idx][2];
+                for (&metric, grid) in metrics.iter().zip(anchor_slots.iter_mut()) {
+                    for (snap_idx, &iy) in tp.live_indices.iter().enumerate() {
+                        let srow = snap_idx * nx;
+                        let drow = iy * nx;
+                        match metric {
+                            RiskMetric::Vega => {
+                                for ix in 0..nx {
+                                    grid[drow + ix] +=
+                                        tp.scale * (up.pv[srow + ix] - dn.pv[srow + ix]) * inv_2dv;
+                                }
+                            }
+                            RiskMetric::Vanna => {
+                                for ix in 0..nx {
+                                    grid[drow + ix] += tp.scale
+                                        * (up.delta[srow + ix] - dn.delta[srow + ix])
+                                        * inv_2dv;
+                                }
+                            }
+                            RiskMetric::Volga => {
+                                if let Some(m) = mid {
+                                    for ix in 0..nx {
+                                        grid[drow + ix] += tp.scale
+                                            * (up.pv[srow + ix] - 2.0 * m.pv[srow + ix]
+                                                + dn.pv[srow + ix])
+                                            * inv_dv2;
+                                    }
+                                }
+                            }
+                            RiskMetric::Pv
+                            | RiskMetric::Delta
+                            | RiskMetric::Gamma
+                            | RiskMetric::Charm
+                            | RiskMetric::Theta => {}
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for r in &results {
+            let tp = &plans[r.p_idx];
+            let anchor_slots = &mut per_anchor[r.a_idx];
+            for (&metric, grid) in metrics.iter().zip(anchor_slots.iter_mut()) {
+                let src = match metric {
+                    RiskMetric::Pv => &r.pv,
+                    RiskMetric::Delta => &r.delta,
+                    RiskMetric::Gamma => &r.gamma,
+                    RiskMetric::Theta => &r.theta,
+                    RiskMetric::Charm => &r.charm,
+                    RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga => continue,
+                };
+                for (snap_idx, &iy) in tp.live_indices.iter().enumerate() {
+                    let srow = snap_idx * nx;
+                    let drow = iy * nx;
+                    for ix in 0..nx {
+                        grid[drow + ix] += tp.scale * src[srow + ix];
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(per_anchor)
+}
+
+// ============================================================================
+// Flat parallel single-point PDE pricing (shared by instrument & portfolio)
+// ============================================================================
+
+struct SinglePointPlan<'a> {
+    problem: PdeProblem<'a>,
+    scale: f64,
+    plan: FrozenPdePlan,
+    step_rates: Vec<StepRates>,
+    shared_geom: Option<SharedAnchorGeom>,
+}
+
+#[derive(Clone, Copy)]
+struct SingleJob {
+    p_idx: usize,
+    anchor_slot: usize,
+    vol_slot: usize,
+    mask: SnapshotMask,
+}
+
+/// Evaluates all 8 [`Greeks`] across a batch of live `(Instrument, qty)` pairs at a single
+/// `(spot, t = 0)` point using one flat Rayon job pool over `(problem, anchor_bump, vol_bump)`,
+/// sharing each problem's [`FrozenPdePlan`], `StepRates`, and [`SharedAnchorGeom`].
+#[allow(clippy::too_many_lines)]
+pub(crate) fn price_live_instruments_pde_parallel(
+    items: &[(Instrument, f64)],
+    market: PdeMarket<'_>,
+    lv: Option<&LocalVolSurface>,
+    spot: f64,
+    config: PdeConfig,
+) -> Result<Greeks, DomainError> {
+    let mut total = Greeks::ZERO;
+    let mut rc_puts: Vec<(Instrument, f64)> = Vec::new();
+    let mut live_refs: Vec<(usize, bool, f64)> = Vec::with_capacity(items.len());
+
+    for (idx, (inst, qty)) in items.iter().enumerate() {
+        let mat = inst.maturity().years();
+        if mat <= TIME_TOL {
+            total += Greeks {
+                pv: inst.expiry_payoff(spot),
+                ..Greeks::ZERO
+            }
+            .scale(*qty);
+            continue;
+        }
+        if let Instrument::ReverseConvertible(rc) = inst {
+            let (bond_pv, bond_theta) = rc.bond_pv_theta_at(market.discount_curve, 0.0);
+            total.pv += qty * bond_pv;
+            total.theta += qty * bond_theta;
+            rc_puts.push((rc.embedded_put(), -qty * rc.put_ratio()));
+            live_refs.push((rc_puts.len() - 1, true, 0.0));
+        } else {
+            live_refs.push((idx, false, *qty));
+        }
+    }
+
+    if live_refs.is_empty() {
+        return Ok(total);
+    }
+
+    let mut raw_problems: Vec<ExpandedProblem<'_>> = Vec::with_capacity(live_refs.len() + 2);
+    for &(idx, is_rc, qty) in &live_refs {
+        if is_rc {
+            let (ref put_inst, put_qty) = rc_puts[idx];
+            expand_instrument_problems(put_inst, put_qty, &mut raw_problems);
+        } else {
+            expand_instrument_problems(&items[idx].0, qty, &mut raw_problems);
+        }
+    }
+
+    let base_atm = market.vol.base_atm_vol();
+    let dvol = effective_vol_bump(base_atm);
+    let spots = [spot];
+    let snaps = [0.0];
+
+    let (need_chain_rule, ds, anchor_lvs) = if let Some(lv_surf) = lv
+        && lv_surf.sticky_rule() != crate::vol::local_vol::VolStickyRule::StickyLocalVol
+        && lv_surf.iv_surface().params().eta() != 0.0
+    {
+        let pure_headroom = spot - lv_surf.d_pv_0();
+        if pure_headroom > 1e-2 {
+            let ds = (0.005 * spot).max(1e-3).min(0.25 * pure_headroom);
+            let lv_dn = lv_surf.reanchor(Spot::new(spot - ds)?)?;
+            let lv_up = lv_surf.reanchor(Spot::new(spot + ds)?)?;
+            (true, ds, vec![lv_dn, lv_surf.clone(), lv_up])
+        } else {
+            (false, 0.0, vec![lv_surf.clone()])
+        }
+    } else if let Some(lv_surf) = lv {
+        (false, 0.0, vec![lv_surf.clone()])
+    } else {
+        (false, 0.0, Vec::new())
+    };
+
+    let (iv_dn, iv_up) = match lv {
+        None => (None, None),
+        Some(lv_surf) => (
+            Some(
+                lv_surf
+                    .iv_surface()
+                    .with_parallel_vol_shift_floored(-dvol, 1e-4),
+            ),
+            Some(
+                lv_surf
+                    .iv_surface()
+                    .with_parallel_vol_shift_floored(dvol, 1e-4),
+            ),
+        ),
+    };
+
+    let plan_vol = match market.vol {
+        PdeVol::Flat(sigma) => PdeVol::Flat(sigma + dvol),
+        PdeVol::Local { ref_vol, .. } => PdeVol::Flat(ref_vol + dvol),
+    };
+    let plan_market = PdeMarket {
+        vol: plan_vol,
+        ..market
+    };
+
+    let mut plans: Vec<SinglePointPlan<'_>> = Vec::with_capacity(raw_problems.len());
+    for ep in raw_problems {
+        let plan = build_plan(&ep.problem, ep.strike, plan_market, &spots, &snaps, config)?;
+        let step_rates = precompute_step_rates(&plan, market);
+        let shared_geom = lv.map(|lv_surf| {
+            let step_mid_times: Vec<f64> = plan
+                .time_grid
+                .steps
+                .iter()
+                .map(|s| f64::midpoint(s.t_low, s.t_high))
+                .collect();
+            lv_surf.build_shared_anchor_geom(&plan.grid.nodes, &step_mid_times)
+        });
+        plans.push(SinglePointPlan {
+            problem: ep.problem,
+            scale: ep.scale,
+            plan,
+            step_rates,
+            shared_geom,
+        });
+    }
+
+    // `anchor_slot`: 0=dn, 1=mid, 2=up (when `need_chain_rule` else only 1=mid)
+    // `vol_slot`: 0=dn, 1=mid, 2=up
+    let n_probs = plans.len();
+    let jobs_per_prob = if need_chain_rule { 9 } else { 3 };
+    let mut jobs = Vec::with_capacity(n_probs * jobs_per_prob);
+    let mask_pv = SnapshotMask::PV;
+    let mask_pv_d = SnapshotMask::PV.union(SnapshotMask::DELTA);
+    let mask_pv_d_g_t = SnapshotMask::PV
+        .union(SnapshotMask::DELTA)
+        .union(SnapshotMask::GAMMA)
+        .union(SnapshotMask::THETA);
+    for p_idx in 0..n_probs {
+        jobs.push(SingleJob {
+            p_idx,
+            anchor_slot: 1,
+            vol_slot: 0,
+            mask: mask_pv_d,
+        });
+        jobs.push(SingleJob {
+            p_idx,
+            anchor_slot: 1,
+            vol_slot: 1,
+            mask: SnapshotMask::ALL,
+        });
+        jobs.push(SingleJob {
+            p_idx,
+            anchor_slot: 1,
+            vol_slot: 2,
+            mask: mask_pv_d,
+        });
+        if need_chain_rule {
+            for a_slot in [0, 2] {
+                jobs.push(SingleJob {
+                    p_idx,
+                    anchor_slot: a_slot,
+                    vol_slot: 0,
+                    mask: mask_pv,
+                });
+                jobs.push(SingleJob {
+                    p_idx,
+                    anchor_slot: a_slot,
+                    vol_slot: 1,
+                    mask: mask_pv_d_g_t,
+                });
+                jobs.push(SingleJob {
+                    p_idx,
+                    anchor_slot: a_slot,
+                    vol_slot: 2,
+                    mask: mask_pv,
+                });
+            }
+        }
+    }
+
+    let flat_vol_base = match market.vol {
+        PdeVol::Flat(sigma) => sigma,
+        PdeVol::Local { .. } => 0.0,
+    };
+
+    let job_results: Vec<[f64; 5]> = jobs
+        .par_iter()
+        .map_init(
+            || (PdeWorkspace::new(), PdeSnapshotSet::zeros(1, 1)),
+            |(ws, buf), &job| {
+                let sp = &plans[job.p_idx];
+                if let (Some(geom), Some(iv_d), Some(iv_u)) =
+                    (sp.shared_geom.as_ref(), iv_dn.as_ref(), iv_up.as_ref())
+                {
+                    let a_idx = if need_chain_rule { job.anchor_slot } else { 0 };
+                    let lv_a = &anchor_lvs[a_idx];
+                    let iv_ref = match job.vol_slot {
+                        0 => iv_d,
+                        1 => lv_a.iv_surface(),
+                        _ => iv_u,
+                    };
+                    let overrides = SolveOverrides {
+                        step_rates: Some(&sp.step_rates),
+                        lv_cached: Some(CachedLocalVol {
+                            source: CachedLocalSource::SharedAnchor {
+                                geom,
+                                anchor_spot: lv_a.scenario_spot().value(),
+                            },
+                            iv: iv_ref,
+                            base: lv_a,
+                        }),
+                        mask: job.mask,
+                    };
+                    solve_problem_with_plan_core(
+                        &sp.problem,
+                        &sp.plan,
+                        market,
+                        &spots,
+                        &snaps,
+                        overrides,
+                        ws,
+                        buf,
+                    )?;
+                } else {
+                    let sigma = match job.vol_slot {
+                        0 => flat_vol_base - dvol,
+                        1 => flat_vol_base,
+                        _ => flat_vol_base + dvol,
+                    };
+                    let m = PdeMarket {
+                        vol: PdeVol::Flat(sigma),
+                        ..market
+                    };
+                    let overrides = SolveOverrides {
+                        step_rates: Some(&sp.step_rates),
+                        lv_cached: None,
+                        mask: job.mask,
+                    };
+                    solve_problem_with_plan_core(
+                        &sp.problem,
+                        &sp.plan,
+                        m,
+                        &spots,
+                        &snaps,
+                        overrides,
+                        ws,
+                        buf,
+                    )?;
+                }
+                Ok([
+                    buf.pv[0],
+                    buf.delta[0],
+                    buf.gamma[0],
+                    buf.theta[0],
+                    buf.charm[0],
+                ])
+            },
+        )
+        .collect::<Result<Vec<_>, DomainError>>()?;
+
+    let inv_2dv = 1.0 / (2.0 * dvol);
+    let inv_dv2 = 1.0 / (dvol * dvol);
+    for (p_idx, sp) in plans.iter().enumerate() {
+        let base_off = p_idx * jobs_per_prob;
+        let dn = job_results[base_off];
+        let mid = job_results[base_off + 1];
+        let up = job_results[base_off + 2];
+
+        let mid_vega = (up[0] - dn[0]) * inv_2dv;
+        let mut g = Greeks {
+            pv: mid[0],
+            delta: mid[1],
+            gamma: mid[2],
+            vega: mid_vega,
+            vanna: (up[1] - dn[1]) * inv_2dv,
+            volga: (up[0] - 2.0 * mid[0] + dn[0]) * inv_dv2,
+            charm: mid[4],
+            theta: mid[3],
+        };
+
+        if need_chain_rule {
+            let adn_vdn = job_results[base_off + 3];
+            let adn_mid = job_results[base_off + 4];
+            let adn_vup = job_results[base_off + 5];
+            let aup_vdn = job_results[base_off + 6];
+            let aup_mid = job_results[base_off + 7];
+            let aup_vup = job_results[base_off + 8];
+
+            let adn_vega = (adn_vup[0] - adn_vdn[0]) * inv_2dv;
+            let aup_vega = (aup_vup[0] - aup_vdn[0]) * inv_2dv;
+            let inv_2ds = 1.0 / (2.0 * ds);
+            let inv_ds2 = 1.0 / (ds * ds);
+
+            g.delta += (aup_mid[0] - adn_mid[0]) * inv_2ds;
+            g.gamma += 2.0 * (aup_mid[1] - adn_mid[1]) * inv_2ds
+                + (aup_mid[0] - 2.0 * mid[0] + adn_mid[0]) * inv_ds2;
+            g.vanna += (aup_vega - adn_vega) * inv_2ds;
+            g.charm += (aup_mid[3] - adn_mid[3]) * inv_2ds;
+        }
+        total += g.scale(sp.scale);
+    }
+
+    Ok(total)
 }

@@ -18,13 +18,13 @@ use crate::{
     },
     market::MarketData,
     portfolio::Greeks,
-    types::{BarrierLevel, NonNegativeF64, PositiveF64, Spot, Strike, TimeAdvance, TimeToMaturity},
+    types::{BarrierLevel, NonNegativeF64, PositiveF64, Strike, TimeAdvance, TimeToMaturity},
     vol::local_vol::{LocalVolSurface, VolStickyRule},
 };
 
 pub use config::{DividendPolicy, PdeConfig, PdeWorkspace};
 use config::{PdeMarket, PdeVol};
-use solver::{effective_vol_bump, solve_instrument_vol_bumps};
+use solver::price_live_instruments_pde_parallel;
 pub use surface::evaluate_pde_surface;
 
 pub(crate) const TIME_TOL: f64 = 1e-12;
@@ -38,10 +38,18 @@ pub fn price_instrument_pde(
     market: &MarketData,
     config: PdeConfig,
 ) -> Result<Greeks, DomainError> {
-    let mut ws = PdeWorkspace::new();
     let lv = build_local_vol(market, config)?;
     let spot = market.spot.value();
-    price_instrument_with_local_vol(instrument, market, lv.as_ref(), spot, config, &mut ws)
+    let vol = match lv.as_ref() {
+        None => PdeVol::Flat(market.flat_vol.value()),
+        Some(lv_surf) => PdeVol::Local {
+            surface: lv_surf,
+            ref_vol: lv_surf.representative_vol(),
+        },
+    };
+    let pde_mkt = make_pde_mkt(market, config, vol);
+    let items = [(instrument.clone(), 1.0)];
+    price_live_instruments_pde_parallel(&items, pde_mkt, lv.as_ref(), spot, config)
 }
 
 pub(crate) fn build_local_vol(
@@ -81,144 +89,6 @@ pub(crate) fn make_pde_mkt<'a>(
     }
 }
 
-fn price_instrument_with_local_vol(
-    instrument: &Instrument,
-    market: &MarketData,
-    lv: Option<&LocalVolSurface>,
-    spot: f64,
-    config: PdeConfig,
-    ws: &mut PdeWorkspace,
-) -> Result<Greeks, DomainError> {
-    let mat = instrument.maturity().years();
-    if mat <= TIME_TOL {
-        return Ok(Greeks {
-            pv: instrument.expiry_payoff(spot),
-            ..Greeks::ZERO
-        });
-    }
-
-    let Some(lv_surf) = lv else {
-        let pde_mkt = make_pde_mkt(market, config, PdeVol::Flat(market.flat_vol.value()));
-        return price_instrument_with_ws(instrument, pde_mkt, spot, config, ws);
-    };
-
-    let ref_vol = lv_surf.representative_vol();
-    let mid = price_instrument_with_ws(
-        instrument,
-        make_pde_mkt(
-            market,
-            config,
-            PdeVol::Local {
-                surface: lv_surf,
-                ref_vol,
-            },
-        ),
-        spot,
-        config,
-        ws,
-    )?;
-
-    if !needs_sticky_anchor_chain_rule(Some(lv_surf)) {
-        return Ok(mid);
-    }
-
-    let pure_headroom = spot - lv_surf.d_pv_0();
-    if pure_headroom <= 1e-2 {
-        return Ok(mid);
-    }
-    let ds = (0.005 * spot).max(1e-3).min(0.25 * pure_headroom);
-    let lv_dn = lv_surf.reanchor(Spot::new(spot - ds)?)?;
-    let lv_up = lv_surf.reanchor(Spot::new(spot + ds)?)?;
-
-    // Exact chain-rule anchor bumps at fixed spot `spot` (zero barrier/digital smearing).
-    let anc_dn = price_instrument_with_ws(
-        instrument,
-        make_pde_mkt(
-            market,
-            config,
-            PdeVol::Local {
-                surface: &lv_dn,
-                ref_vol,
-            },
-        ),
-        spot,
-        config,
-        ws,
-    )?;
-    let anc_up = price_instrument_with_ws(
-        instrument,
-        make_pde_mkt(
-            market,
-            config,
-            PdeVol::Local {
-                surface: &lv_up,
-                ref_vol,
-            },
-        ),
-        spot,
-        config,
-        ws,
-    )?;
-
-    let inv_2ds = 1.0 / (2.0 * ds);
-    let inv_ds2 = 1.0 / (ds * ds);
-    Ok(Greeks {
-        pv: mid.pv,
-        delta: mid.delta + (anc_up.pv - anc_dn.pv) * inv_2ds,
-        gamma: mid.gamma
-            + 2.0 * (anc_up.delta - anc_dn.delta) * inv_2ds
-            + (anc_up.pv - 2.0 * mid.pv + anc_dn.pv) * inv_ds2,
-        vega: mid.vega,
-        vanna: mid.vanna + (anc_up.vega - anc_dn.vega) * inv_2ds,
-        volga: mid.volga,
-        charm: mid.charm + (anc_up.theta - anc_dn.theta) * inv_2ds,
-        theta: mid.theta,
-    })
-}
-
-fn price_instrument_with_ws(
-    instrument: &Instrument,
-    market: PdeMarket<'_>,
-    spot: f64,
-    config: PdeConfig,
-    ws: &mut PdeWorkspace,
-) -> Result<Greeks, DomainError> {
-    let mat = instrument.maturity().years();
-    if mat <= TIME_TOL {
-        return Ok(Greeks {
-            pv: instrument.expiry_payoff(spot),
-            ..Greeks::ZERO
-        });
-    }
-
-    let spots = [spot];
-    let snaps = [0.0];
-    let dvol = effective_vol_bump(market.vol.base_atm_vol());
-    let (dn, up, mid) =
-        solve_instrument_vol_bumps(instrument, market, &spots, &snaps, config, true, ws)?;
-    let base = mid.as_ref().ok_or(DomainError::PdeFailure {
-        reason: "missing center snapshot from frozen vol-bump solve",
-    })?;
-
-    let (bond_pv, bond_theta) = match instrument {
-        Instrument::ReverseConvertible(rc) => rc.bond_pv_theta_at(market.discount_curve, 0.0),
-        Instrument::Vanilla { .. } | Instrument::Digital { .. } | Instrument::Barrier(_) => {
-            (0.0, 0.0)
-        }
-    };
-
-    Ok(Greeks {
-        pv: base.pv[0] + bond_pv,
-        delta: base.delta[0],
-        gamma: base.gamma[0],
-        vega: (up.pv[0] - dn.pv[0]) / (2.0 * dvol),
-        vanna: (up.delta[0] - dn.delta[0]) / (2.0 * dvol),
-        volga: (up.pv[0] - 2.0 * base.pv[0] + dn.pv[0]) / (dvol * dvol),
-        charm: base.charm[0],
-        theta: base.theta[0] + bond_theta,
-    })
-}
-
 /// Evaluates all 8 risk metrics across a [`Portfolio`] at `market` and calendar time advance `dt`.
 ///
 /// # Errors
@@ -241,41 +111,51 @@ pub fn price_portfolio_pde(
         delta: portfolio.underlying_shares(),
         ..Greeks::ZERO
     };
-    let mut ws = PdeWorkspace::new();
+    let mut live_items = Vec::with_capacity(portfolio.positions().len());
 
     for pos in portfolio.positions() {
-        let g = match pos.instrument().advance_time(time_advance) {
-            AdvancedInstrument::Live(inst) => price_instrument_with_local_vol(
-                &inst,
-                &shifted_market,
-                lv.as_ref(),
-                spot,
-                config,
-                &mut ws,
-            )?,
-            AdvancedInstrument::Expired => Greeks {
-                pv: pos.instrument().expiry_payoff(spot),
-                ..Greeks::ZERO
-            },
+        match pos.instrument().advance_time(time_advance) {
+            AdvancedInstrument::Live(inst) => live_items.push((inst, pos.quantity())),
+            AdvancedInstrument::Expired => {
+                total += Greeks {
+                    pv: pos.instrument().expiry_payoff(spot),
+                    ..Greeks::ZERO
+                }
+                .scale(pos.quantity());
+            }
             AdvancedInstrument::CashAtExpiry { amount, maturity } => {
                 let pv = amount * (-shifted_market.discount_curve.integral_raw(maturity)).exp();
                 let r0 = shifted_market.discount_curve.forward_rate_raw(0.0);
-                Greeks {
+                total += Greeks {
                     pv,
                     theta: r0 * pv,
                     ..Greeks::ZERO
                 }
+                .scale(pos.quantity());
             }
             AdvancedInstrument::RcBondOnly(rc) => {
                 let (pv, theta) = rc.bond_pv_theta_at(&shifted_market.discount_curve, 0.0);
-                Greeks {
+                total += Greeks {
                     pv,
                     theta,
                     ..Greeks::ZERO
                 }
+                .scale(pos.quantity());
             }
+        }
+    }
+
+    if !live_items.is_empty() {
+        let vol = match lv.as_ref() {
+            None => PdeVol::Flat(shifted_market.flat_vol.value()),
+            Some(lv_surf) => PdeVol::Local {
+                surface: lv_surf,
+                ref_vol: lv_surf.representative_vol(),
+            },
         };
-        total += g.scale(pos.quantity());
+        let pde_mkt = make_pde_mkt(&shifted_market, config, vol);
+        total +=
+            price_live_instruments_pde_parallel(&live_items, pde_mkt, lv.as_ref(), spot, config)?;
     }
     Ok(total)
 }
@@ -296,18 +176,22 @@ pub fn price_portfolio_pde_at_market(
         delta: portfolio.underlying_shares(),
         ..Greeks::ZERO
     };
-    let mut ws = PdeWorkspace::new();
-
-    for pos in portfolio.positions() {
-        let g = price_instrument_with_local_vol(
-            pos.instrument(),
-            market,
-            lv.as_ref(),
-            spot,
-            config,
-            &mut ws,
-        )?;
-        total += g.scale(pos.quantity());
+    let live_items: Vec<(Instrument, f64)> = portfolio
+        .positions()
+        .iter()
+        .map(|pos| (pos.instrument().clone(), pos.quantity()))
+        .collect();
+    if !live_items.is_empty() {
+        let vol = match lv.as_ref() {
+            None => PdeVol::Flat(market.flat_vol.value()),
+            Some(lv_surf) => PdeVol::Local {
+                surface: lv_surf,
+                ref_vol: lv_surf.representative_vol(),
+            },
+        };
+        let pde_mkt = make_pde_mkt(market, config, vol);
+        total +=
+            price_live_instruments_pde_parallel(&live_items, pde_mkt, lv.as_ref(), spot, config)?;
     }
     Ok(total)
 }

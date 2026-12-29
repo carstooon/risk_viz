@@ -9,11 +9,13 @@ use crate::{
     market::MarketData,
     pde::{
         TIME_TOL, build_local_vol,
-        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace},
+        config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
         make_pde_mkt, needs_sticky_anchor_chain_rule,
         solver::{
-            VolSweepSpec, VolSweepTarget, accumulate_instrument_vol_sweep_frozen,
-            effective_vol_bump, solve_instrument_snapshots, solve_instrument_vol_bumps,
+            MultiAnchorSweepSpec, MultiAnchorSweepTarget, VolSweepSpec, VolSweepTarget,
+            accumulate_instrument_vol_sweep_frozen, accumulate_instrument_vol_sweep_multi_anchor,
+            effective_vol_bump, precompute_shifted_ivs, solve_instrument_snapshots,
+            solve_instrument_vol_bumps, solve_time_surface_sticky_anchors,
         },
         tridiag::NaturalCubicSplinePlan,
     },
@@ -150,6 +152,7 @@ fn eval_spot_vs_vol_single_anchor_f64(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn eval_spot_vs_vol_sticky_anchors(
     ctx: &SpotVsVolContext<'_>,
     base_lv: &LocalVolSurface,
@@ -157,6 +160,16 @@ fn eval_spot_vs_vol_sticky_anchors(
 ) -> Result<Vec<f32>, DomainError> {
     let nx = ctx.spots.len();
     let ny = ctx.vols.len();
+    let dv_axis = if ny >= 2 {
+        (vol_axis.max() - vol_axis.min()) / ((ny - 1) as f64)
+    } else {
+        1.0
+    };
+    let needed = required_anchor_metrics(ctx.metric);
+    let need_vol_fd = needed
+        .iter()
+        .any(|m| matches!(m, RiskMetric::Vega | RiskMetric::Vanna | RiskMetric::Volga));
+
     let headroom = (0.005 * ctx.spots[0]).max(1e-3);
     let min_a = ctx.spots[0].max(base_lv.d_pv_0() + headroom);
     let max_a = ctx.spots[nx - 1].max(min_a + headroom);
@@ -164,57 +177,241 @@ fn eval_spot_vs_vol_sticky_anchors(
     let anchors: Vec<f64> = (0..m_count)
         .map(|k| min_a + (max_a - min_a) * (k as f64) / ((m_count - 1) as f64))
         .collect();
-
-    let needed = required_anchor_metrics(ctx.metric);
     let anchor_lvs: Vec<LocalVolSurface> = anchors
         .iter()
         .map(|&a| base_lv.reanchor(Spot::new(a)?))
         .collect::<Result<Vec<_>, _>>()?;
 
-    // Single PDE sweep per anchor populating all required components in full f64 precision.
-    let per_anchor: Vec<Vec<Vec<f64>>> = anchor_lvs
-        .par_iter()
-        .map(|lv_a| {
-            let anchor_ctx = SpotVsVolContext {
-                local_vol: Some(lv_a),
-                cash: 0.0,
-                shares: 0.0,
-                ..*ctx
-            };
-            eval_spot_vs_vol_single_anchor_f64(&anchor_ctx, needed, vol_axis, ny)
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
+    let total_cells = nx * ny;
+    // Flat grids with layout `[anchor_idx * total_cells + iy * nx + ix]`.
+    let anchor_grids: Vec<Vec<f64>> = if !need_vol_fd {
+        let max_vol = ctx.vols.iter().copied().fold(0.0_f64, f64::max);
+        let base_mkt = PdeMarket {
+            vol: PdeVol::Local {
+                surface: base_lv,
+                ref_vol: base_lv.representative_vol().max(max_vol),
+            },
+            discount_curve: &ctx.shifted_market.discount_curve,
+            borrow_curve: &ctx.shifted_market.borrow_curve,
+            dividends: ctx.shifted_market.dividends.as_slice(),
+            dividend_policy: ctx.config.dividend_policy(),
+        };
+        let shifted_ivs = precompute_shifted_ivs(base_lv, ctx.vols);
+        let spec = MultiAnchorSweepSpec {
+            base_market: base_mkt,
+            base_lv,
+            anchor_lvs: &anchor_lvs,
+            vols: ctx.vols,
+            shifted_ivs: &shifted_ivs,
+            query_spots: ctx.spots,
+            config: ctx.config,
+        };
+        let mut out_grids = vec![vec![0.0_f64; m_count * total_cells]; needed.len()];
+        let mut target = MultiAnchorSweepTarget::BaseMetrics {
+            metrics: needed,
+            out_grids: &mut out_grids,
+        };
+        for (adv, qty, _) in ctx.advanced {
+            if let AdvancedInstrument::Live(inst) = adv {
+                accumulate_instrument_vol_sweep_multi_anchor(inst, spec, *qty, &mut target)?;
+            }
+        }
+        out_grids
+    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
+        let mut ext_vols = Vec::with_capacity(ny + 2);
+        ext_vols.push(vol_axis.min() - dv_axis);
+        ext_vols.extend_from_slice(ctx.vols);
+        ext_vols.push(vol_axis.max() + dv_axis);
+        let n_ext = ext_vols.len();
+
+        let base_mkt = PdeMarket {
+            vol: PdeVol::Local {
+                surface: base_lv,
+                ref_vol: base_lv.representative_vol() + dv_axis,
+            },
+            discount_curve: &ctx.shifted_market.discount_curve,
+            borrow_curve: &ctx.shifted_market.borrow_curve,
+            dividends: ctx.shifted_market.dividends.as_slice(),
+            dividend_policy: ctx.config.dividend_policy(),
+        };
+        let shifted_ivs = precompute_shifted_ivs(base_lv, &ext_vols);
+        let spec = MultiAnchorSweepSpec {
+            base_market: base_mkt,
+            base_lv,
+            anchor_lvs: &anchor_lvs,
+            vols: &ext_vols,
+            shifted_ivs: &shifted_ivs,
+            query_spots: ctx.spots,
+            config: ctx.config,
+        };
+        let ext_stride = n_ext * nx;
+        let mask = SnapshotMask::for_vol_fd_metrics(needed);
+        let mut pv_grids = vec![0.0_f64; m_count * ext_stride];
+        let mut delta_grids = vec![0.0_f64; m_count * ext_stride];
+        let mut target = MultiAnchorSweepTarget::PvAndDelta {
+            pv_grids: &mut pv_grids,
+            delta_grids: &mut delta_grids,
+            mask,
+        };
+        for (adv, qty, _) in ctx.advanced {
+            if let AdvancedInstrument::Live(inst) = adv {
+                accumulate_instrument_vol_sweep_multi_anchor(inst, spec, *qty, &mut target)?;
+            }
+        }
+        let mut out_grids = vec![vec![0.0_f64; m_count * total_cells]; needed.len()];
+        for (&metric, out_grid) in needed.iter().zip(out_grids.iter_mut()) {
+            for a_idx in 0..m_count {
+                let src_a = a_idx * ext_stride;
+                let dst_a = a_idx * total_cells;
+                for iy in 0..ny {
+                    let dn = src_a + iy * nx;
+                    let mid = src_a + (iy + 1) * nx;
+                    let up = src_a + (iy + 2) * nx;
+                    let out_row = &mut out_grid[dst_a + iy * nx..dst_a + (iy + 1) * nx];
+                    for ix in 0..nx {
+                        out_row[ix] = match metric {
+                            RiskMetric::Vega => {
+                                (pv_grids[up + ix] - pv_grids[dn + ix]) / (2.0 * dv_axis)
+                            }
+                            RiskMetric::Vanna => {
+                                (delta_grids[up + ix] - delta_grids[dn + ix]) / (2.0 * dv_axis)
+                            }
+                            RiskMetric::Volga => {
+                                (pv_grids[up + ix] - 2.0 * pv_grids[mid + ix] + pv_grids[dn + ix])
+                                    / (dv_axis * dv_axis)
+                            }
+                            RiskMetric::Pv
+                            | RiskMetric::Delta
+                            | RiskMetric::Gamma
+                            | RiskMetric::Charm
+                            | RiskMetric::Theta => 0.0,
+                        };
+                    }
+                }
+            }
+        }
+        out_grids
+    } else {
+        // Rare coarse-axis fallback: evaluate direct FD per anchor.
+        let per_anchor: Vec<Vec<Vec<f64>>> = anchor_lvs
+            .par_iter()
+            .map(|lv_a| {
+                let anchor_ctx = SpotVsVolContext {
+                    local_vol: Some(lv_a),
+                    cash: 0.0,
+                    shares: 0.0,
+                    ..*ctx
+                };
+                eval_spot_vs_vol_direct_f64(&anchor_ctx, needed)
+            })
+            .collect::<Result<Vec<_>, DomainError>>()?;
+        let mut out_grids = vec![vec![0.0_f64; m_count * total_cells]; needed.len()];
+        for (a_idx, a_slots) in per_anchor.into_iter().enumerate() {
+            let dst_a = a_idx * total_cells;
+            for (slot, grid) in a_slots.into_iter().enumerate() {
+                out_grids[slot][dst_a..dst_a + total_cells].copy_from_slice(&grid);
+            }
+        }
+        out_grids
+    };
+
+    // Anchor-independent deterministic contributions (bond/coupon PV & Theta, expired payoffs).
+    let (det_pv_const, det_theta_const) = deterministic_portfolio_offsets(ctx);
+    let has_expired_pv = ctx.metric == RiskMetric::Pv
+        && ctx
+            .advanced
+            .iter()
+            .any(|(adv, _, _)| matches!(adv, AdvancedInstrument::Expired));
+    let expired_row: Vec<f64> = if has_expired_pv {
+        ctx.spots
+            .iter()
+            .map(|&s| {
+                ctx.advanced
+                    .iter()
+                    .filter_map(|(adv, qty, orig)| match adv {
+                        AdvancedInstrument::Expired => Some(qty * orig.expiry_payoff(s)),
+                        AdvancedInstrument::Live(_)
+                        | AdvancedInstrument::CashAtExpiry { .. }
+                        | AdvancedInstrument::RcBondOnly(_) => None,
+                    })
+                    .sum()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let det_const = match ctx.metric {
+        RiskMetric::Pv => det_pv_const,
+        RiskMetric::Theta => det_theta_const,
+        RiskMetric::Delta
+        | RiskMetric::Gamma
+        | RiskMetric::Vega
+        | RiskMetric::Vanna
+        | RiskMetric::Volga
+        | RiskMetric::Charm => 0.0,
+    };
 
     let spline_plan = NaturalCubicSplinePlan::new(&anchors)?;
-    let total_cells = nx * ny;
+    let point_weights = spline_plan.precompute_point_weights(ctx.spots)?;
     let mut values = vec![0.0_f32; total_cells];
-    let mut ys = vec![0.0; m_count];
-    let mut m_coeffs = vec![0.0; m_count];
-    let mut d_prime = vec![0.0; m_count - 2];
 
-    for iy in 0..ny {
-        let row = iy * nx;
-        for (ix, &s) in ctx.spots.iter().enumerate() {
-            let cell = row + ix;
-            let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
-                for k in 0..m_count {
-                    ys[k] = per_anchor[k][slot][cell];
+    values.par_chunks_mut(nx).enumerate().for_each_init(
+        || vec![0.0_f64; m_count],
+        |ys, (iy, out_row)| {
+            let row = iy * nx;
+            for (ix, (&s, w)) in ctx.spots.iter().zip(&point_weights).enumerate() {
+                let cell = row + ix;
+                let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
+                    let grid = &anchor_grids[slot];
+                    for (k, y) in ys.iter_mut().enumerate() {
+                        *y = grid[k * total_cells + cell];
+                    }
+                    Ok(w.eval_jet(ys))
+                };
+                let mut v = combine_sticky_anchor_metric(
+                    ctx.metric,
+                    ctx.cash,
+                    ctx.shares,
+                    s,
+                    1.0,
+                    &mut eval_jet,
+                )
+                .unwrap_or(0.0)
+                    + det_const;
+                if has_expired_pv {
+                    v += expired_row[ix];
                 }
-                spline_plan.solve_into(&ys, &mut m_coeffs, &mut d_prime)?;
-                Ok(spline_plan.eval_jet(&ys, &m_coeffs, s))
-            };
-            let v = combine_sticky_anchor_metric(
-                ctx.metric,
-                ctx.cash,
-                ctx.shares,
-                s,
-                1.0,
-                &mut eval_jet,
-            )?;
-            values[cell] = v as f32;
+                out_row[ix] = v as f32;
+            }
+        },
+    );
+    Ok(values)
+}
+
+fn deterministic_portfolio_offsets(ctx: &SpotVsVolContext<'_>) -> (f64, f64) {
+    let mut pv = 0.0;
+    let mut theta = 0.0;
+    for (adv, qty, _) in ctx.advanced {
+        match adv {
+            AdvancedInstrument::Live(Instrument::ReverseConvertible(rc))
+            | AdvancedInstrument::RcBondOnly(rc) => {
+                let (bpv, bth) = rc.bond_pv_theta_at(&ctx.shifted_market.discount_curve, 0.0);
+                pv += qty * bpv;
+                theta += qty * bth;
+            }
+            AdvancedInstrument::CashAtExpiry { amount, maturity } => {
+                let p = amount * (-ctx.shifted_market.discount_curve.integral_raw(*maturity)).exp();
+                let r0 = ctx.shifted_market.discount_curve.forward_rate_raw(0.0);
+                pv += qty * p;
+                theta += qty * r0 * p;
+            }
+            AdvancedInstrument::Live(
+                Instrument::Vanilla { .. } | Instrument::Digital { .. } | Instrument::Barrier(_),
+            )
+            | AdvancedInstrument::Expired => {}
         }
     }
-    Ok(values)
+    (pv, theta)
 }
 
 fn combine_sticky_anchor_metric<F>(
@@ -297,11 +494,13 @@ fn eval_spot_vs_vol_padded_f64(
         config: ctx.config,
     };
     let total_cells = n_ext * nx;
+    let mask = SnapshotMask::for_vol_fd_metrics(metrics);
     let mut pv_grid = vec![0.0; total_cells];
     let mut delta_grid = vec![0.0; total_cells];
     let mut target = VolSweepTarget::PvAndDelta {
         pv_grid: &mut pv_grid,
         delta_grid: &mut delta_grid,
+        mask,
     };
     for (adv, qty, _) in ctx.advanced {
         if let AdvancedInstrument::Live(inst) = adv {
@@ -491,6 +690,7 @@ fn eval_single_vol_row_fd(
     let mut accs = vec![vec![0.0; nx]; metrics.len()];
     let need_volga = metrics.contains(&RiskMetric::Volga);
     let dvol = effective_vol_bump(sigma);
+    let mask = SnapshotMask::for_vol_fd_metrics(metrics);
 
     for (adv, qty, _) in ctx.advanced {
         if let AdvancedInstrument::Live(inst) = adv {
@@ -501,6 +701,7 @@ fn eval_single_vol_row_fd(
                 &[0.0],
                 ctx.config,
                 need_volga,
+                mask,
                 ws,
             )?;
             let snaps = VolBumpSnapshots {
@@ -727,6 +928,7 @@ fn eval_position_time_surface_multi(
     if need_vol_fd {
         let dvol = effective_vol_bump(pde_mkt.vol.base_atm_vol());
         let need_volga = metrics.contains(&RiskMetric::Volga);
+        let mask = SnapshotMask::for_vol_fd_metrics(metrics);
         let (dn, up, mid) = solve_instrument_vol_bumps(
             pos.instrument(),
             pde_mkt,
@@ -734,6 +936,7 @@ fn eval_position_time_surface_multi(
             &live_times,
             config,
             need_volga,
+            mask,
             ws,
         )?;
         let snaps = VolBumpSnapshots {
@@ -755,8 +958,16 @@ fn eval_position_time_surface_multi(
             }
         }
     } else {
-        let snap_set =
-            solve_instrument_snapshots(pos.instrument(), pde_mkt, spots, &live_times, config, ws)?;
+        let mask = SnapshotMask::for_base_metrics(metrics);
+        let snap_set = solve_instrument_snapshots(
+            pos.instrument(),
+            pde_mkt,
+            spots,
+            &live_times,
+            config,
+            mask,
+            ws,
+        )?;
         for (&metric, local) in metrics.iter().zip(locals.iter_mut()) {
             for (snap_idx, &iy) in live_indices.iter().enumerate() {
                 let drow = iy * nx;
@@ -824,59 +1035,87 @@ fn eval_spot_vs_time_sticky_anchors(
     let m_count = anchors.len();
     let needed = required_anchor_metrics(metric);
 
-    let per_anchor: Vec<Vec<Vec<f64>>> = anchor_lvs
-        .par_iter()
-        .map(|lv_a| {
-            let pde_mkt = make_pde_mkt(
-                market,
-                config,
-                PdeVol::Local {
-                    surface: lv_a,
-                    ref_vol: lv_a.representative_vol(),
-                },
-            );
-            let mut grids = vec![vec![0.0; total_cells]; needed.len()];
-            let mut ws = PdeWorkspace::new();
-            for pos in portfolio.positions() {
-                let locals = eval_position_time_surface_multi(
-                    pos, pde_mkt, spots, times, needed, config, &mut ws,
-                )?;
-                for (grid, local) in grids.iter_mut().zip(locals) {
-                    for i in 0..total_cells {
-                        grid[i] += local[i];
-                    }
-                }
-            }
-            Ok(grids)
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
+    let base_mkt = make_pde_mkt(
+        market,
+        config,
+        PdeVol::Local {
+            surface: base_lv,
+            ref_vol: base_lv.representative_vol(),
+        },
+    );
+    let per_anchor = solve_time_surface_sticky_anchors(
+        portfolio.positions(),
+        base_mkt,
+        base_lv,
+        &anchor_lvs,
+        spots,
+        times,
+        needed,
+        config,
+    )?;
+
+    // Deterministic ReverseConvertible bond/coupon and expired payoff contributions are
+    // anchor-independent so they are added directly once after spline evaluation.
+    let need_det_pv = metric == RiskMetric::Pv;
+    let need_det_theta = metric == RiskMetric::Theta;
 
     let spline_plan = NaturalCubicSplinePlan::new(&anchors)?;
     let cash = portfolio.cash();
     let shares = portfolio.underlying_shares();
     let mut values = vec![0.0_f32; total_cells];
-    let mut ys = vec![0.0; m_count];
-    let mut m_coeffs = vec![0.0; m_count];
-    let mut d_prime = vec![0.0; m_count - 2];
 
-    for (iy, &t) in times.iter().enumerate() {
-        let g_t = base_lv.pure_growth(t).max(1e-6);
-        let d_pv_t = base_lv.pure_div_pv(t);
-        let inv_g = 1.0 / g_t;
-        let row = iy * nx;
-        for (ix, &s) in spots.iter().enumerate() {
-            let cell = row + ix;
-            let a_query = (s - d_pv_t) * inv_g + d_pv_0;
-            let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
-                for k in 0..m_count {
-                    ys[k] = per_anchor[k][slot][cell];
+    values.par_chunks_mut(nx).enumerate().for_each_init(
+        || {
+            (
+                vec![0.0; m_count],
+                vec![0.0; m_count],
+                vec![0.0; m_count - 2],
+            )
+        },
+        |(ys, m_coeffs, d_prime), (iy, out_row)| {
+            let t = times[iy];
+            let g_t = base_lv.pure_growth(t).max(1e-6);
+            let d_pv_t = base_lv.pure_div_pv(t);
+            let inv_g = 1.0 / g_t;
+            let row = iy * nx;
+
+            let mut det_bond = 0.0;
+            if need_det_pv || need_det_theta {
+                for pos in portfolio.positions() {
+                    if let Instrument::ReverseConvertible(rc) = pos.instrument()
+                        && t <= rc.maturity().years() + TIME_TOL
+                    {
+                        let (bpv, bth) = rc
+                            .bond_pv_theta_at(&market.discount_curve, t.min(rc.maturity().years()));
+                        det_bond += pos.quantity() * if need_det_pv { bpv } else { bth };
+                    }
                 }
-                spline_plan.solve_into(&ys, &mut m_coeffs, &mut d_prime)?;
-                Ok(spline_plan.eval_jet(&ys, &m_coeffs, a_query))
-            };
-            let v = combine_sticky_anchor_metric(metric, cash, shares, s, inv_g, &mut eval_jet)?;
-            values[cell] = v as f32;
-        }
-    }
+            }
+
+            for (ix, &s) in spots.iter().enumerate() {
+                let cell = row + ix;
+                let a_query = (s - d_pv_t) * inv_g + d_pv_0;
+                let mut eval_jet = |slot: usize| -> Result<(f64, f64, f64), DomainError> {
+                    for k in 0..m_count {
+                        ys[k] = per_anchor[k][slot][cell];
+                    }
+                    spline_plan.solve_into(ys, m_coeffs, d_prime)?;
+                    Ok(spline_plan.eval_jet(ys, m_coeffs, a_query))
+                };
+                let mut v =
+                    combine_sticky_anchor_metric(metric, cash, shares, s, inv_g, &mut eval_jet)
+                        .unwrap_or(0.0)
+                        + det_bond;
+                if need_det_pv {
+                    for pos in portfolio.positions() {
+                        if t > pos.instrument().maturity().years() + TIME_TOL {
+                            v += pos.quantity() * pos.instrument().expiry_payoff(s);
+                        }
+                    }
+                }
+                out_row[ix] = v as f32;
+            }
+        },
+    );
     Ok(values)
 }

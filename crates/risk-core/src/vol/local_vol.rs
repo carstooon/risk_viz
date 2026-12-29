@@ -261,11 +261,7 @@ impl LocalVolTimeSlice {
     }
 
     #[inline]
-    fn eval_pure_local_var_inner(
-        &self,
-        x: f64,
-        mut diag: Option<&mut LocalVolDiagnostics>,
-    ) -> f64 {
+    fn eval_pure_local_var_inner(&self, x: f64, mut diag: Option<&mut LocalVolDiagnostics>) -> f64 {
         let pure_var = if self.eta == 0.0 {
             let num = self.theta_prime;
             if let Some(d) = diag.as_deref_mut() {
@@ -328,7 +324,9 @@ impl LocalVolTimeSlice {
         if x <= 0.0 || s <= 0.0 {
             return 0.0;
         }
-        let clamped = self.eval_pure_local_var_inner(x, diag.as_deref_mut()).sqrt();
+        let clamped = self
+            .eval_pure_local_var_inner(x, diag.as_deref_mut())
+            .sqrt();
         let spot_lv = if self.d_pv == 0.0 {
             clamped
         } else {
@@ -401,8 +399,7 @@ impl FrozenLocalVolGeom {
                     *a_out = 0.0;
                     continue;
                 }
-                let jet =
-                    eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
+                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
                 let g = ImpliedVolSurface::butterfly_denom(yd, jet);
                 let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
                     .clamp(self.min_lv_sq, self.max_lv_sq);
@@ -414,8 +411,174 @@ impl FrozenLocalVolGeom {
                     *a_out = 0.0;
                     continue;
                 }
-                let jet =
-                    eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
+                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        }
+    }
+}
+
+/// Anchor-independent pure-spot geometry shared across sticky-rule anchors and volatility rows
+/// on a frozen `(SpatialGrid, TimeGrid)`.
+///
+/// Storing `ln(x / G(t))` once avoids all per-node `.ln()` calls for every additional anchor
+/// and volatility bump.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedAnchorGeom {
+    n_int: usize,
+    eta: f64,
+    rho: f64,
+    gamma: f64,
+    denom_floor: f64,
+    min_lv_sq: f64,
+    max_lv_sq: f64,
+    y_clamp: f64,
+    sticky_rule: VolStickyRule,
+    d_pv_0: f64,
+    step_t_eff: Vec<f64>,
+    half_x_sq: Vec<f64>,
+    ln_x_over_g: Vec<f64>,
+    /// Populated only for [`VolStickyRule::StickyStrike`] (`ln(x / G(t)) - ln(ref_spot - D_pv(0))`).
+    y_ssvi_ref: Vec<f64>,
+}
+
+impl SharedAnchorGeom {
+    /// Materializes `y_dupire = clamp(ln(x / G(t)) - ln(anchor - D_pv(0)), -y_clamp, y_clamp)`
+    /// for all `(step, interior_node)` entries with zero `.ln()` calls in the inner loop.
+    pub(crate) fn materialize_anchor_y_dupire(&self, anchor_spot: f64) -> Vec<f64> {
+        let ln_pure_a = (anchor_spot - self.d_pv_0).max(1e-12).ln();
+        let y_clamp = self.y_clamp;
+        let mut out = vec![0.0; self.ln_x_over_g.len()];
+        for ((dst, &ln_xg), &h) in out.iter_mut().zip(&self.ln_x_over_g).zip(&self.half_x_sq) {
+            if h != 0.0 {
+                *dst = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
+            }
+        }
+        out
+    }
+
+    /// Evaluates step diffusion coefficients for a single `anchor_spot` without materializing a
+    /// full `y_dupire` buffer (ideal for `SpotVsTime` and single-point solves).
+    #[inline]
+    pub(crate) fn eval_step_diffusion_coeffs_for_anchor(
+        &self,
+        step_idx: usize,
+        anchor_spot: f64,
+        iv: &ImpliedVolSurface,
+        out_a: &mut [f64],
+    ) {
+        let t_eff = self.step_t_eff[step_idx];
+        let atm = iv.atm_curve();
+        let params = iv.params();
+        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
+        let theta_prime = atm.forward_variance_raw(t_eff);
+
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let hx2 = &self.half_x_sq[row_start..row_end];
+        let out = &mut out_a[..self.n_int];
+
+        if self.eta == 0.0 {
+            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
+            for (a_out, &h) in out.iter_mut().zip(hx2) {
+                *a_out = clamped_var * h;
+            }
+            return;
+        }
+
+        let phi = params.phi(theta);
+        let lambda = (1.0 - self.gamma) / (1.0 + theta);
+        let ln_pure_a = (anchor_spot - self.d_pv_0).max(1e-12).ln();
+        let y_clamp = self.y_clamp;
+        let ln_xg_row = &self.ln_x_over_g[row_start..row_end];
+
+        if self.sticky_rule == VolStickyRule::StickyStrike {
+            let y_s_row = &self.y_ssvi_ref[row_start..row_end];
+            for (((a_out, &h), &ln_xg), &ys) in out.iter_mut().zip(hx2).zip(ln_xg_row).zip(y_s_row)
+            {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
+                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        } else {
+            for ((a_out, &h), &ln_xg) in out.iter_mut().zip(hx2).zip(ln_xg_row) {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
+                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        }
+    }
+
+    /// Evaluates step diffusion coefficients reusing a pre-materialized `y_dupire` array
+    /// produced by [`Self::materialize_anchor_y_dupire`].
+    #[inline]
+    pub(crate) fn eval_step_diffusion_coeffs_with_y_dupire(
+        &self,
+        step_idx: usize,
+        y_dupire: &[f64],
+        iv: &ImpliedVolSurface,
+        out_a: &mut [f64],
+    ) {
+        let t_eff = self.step_t_eff[step_idx];
+        let atm = iv.atm_curve();
+        let params = iv.params();
+        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
+        let theta_prime = atm.forward_variance_raw(t_eff);
+
+        let row_start = step_idx * self.n_int;
+        let row_end = row_start + self.n_int;
+        let hx2 = &self.half_x_sq[row_start..row_end];
+        let out = &mut out_a[..self.n_int];
+
+        if self.eta == 0.0 {
+            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
+            for (a_out, &h) in out.iter_mut().zip(hx2) {
+                *a_out = clamped_var * h;
+            }
+            return;
+        }
+
+        let phi = params.phi(theta);
+        let lambda = (1.0 - self.gamma) / (1.0 + theta);
+        let y_dup = &y_dupire[row_start..row_end];
+
+        if self.sticky_rule == VolStickyRule::StickyStrike {
+            let y_s = &self.y_ssvi_ref[row_start..row_end];
+            for (((a_out, &h), &yd), &ys) in out.iter_mut().zip(hx2).zip(y_dup).zip(y_s) {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
+                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
+                    .clamp(self.min_lv_sq, self.max_lv_sq);
+                *a_out = pure_var * h;
+            }
+        } else {
+            for ((a_out, &h), &yd) in out.iter_mut().zip(hx2).zip(y_dup) {
+                if h == 0.0 {
+                    *a_out = 0.0;
+                    continue;
+                }
+                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
                 let g = ImpliedVolSurface::butterfly_denom(yd, jet);
                 let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
                     .clamp(self.min_lv_sq, self.max_lv_sq);
@@ -695,6 +858,68 @@ impl LocalVolSurface {
             half_x_sq,
             y_dupire,
             y_ssvi,
+        }
+    }
+
+    /// Precomputes anchor-independent pure-spot geometry (`half_x_sq`, `ln_x_over_g`, and
+    /// `y_ssvi_ref` for `StickyStrike`) on a frozen `(SpatialGrid, TimeGrid)` shared across all
+    /// sticky anchors and volatility rows.
+    pub(crate) fn build_shared_anchor_geom(
+        &self,
+        nodes: &[f64],
+        step_mid_times: &[f64],
+    ) -> SharedAnchorGeom {
+        let n_int = nodes.len().saturating_sub(2);
+        let n_steps = step_mid_times.len();
+        let total = n_steps * n_int;
+        let params = self.iv_surface.params();
+        let y_clamp = self.config.y_clamp;
+        let is_sticky_strike = self.sticky_rule == VolStickyRule::StickyStrike;
+        let ln_pure_ref = (self.ref_spot.value() - self.d_pv_0).max(1e-12).ln();
+
+        let mut step_t_eff = Vec::with_capacity(n_steps);
+        let mut half_x_sq = vec![0.0; total];
+        let mut ln_x_over_g = vec![0.0; total];
+        let mut y_ssvi_ref = vec![0.0; if is_sticky_strike { total } else { 0 }];
+
+        for (si, &t_mid) in step_mid_times.iter().enumerate() {
+            let t_eff = t_mid.max(self.config.min_time);
+            step_t_eff.push(t_eff);
+            let g_t = self.pure_growth(t_eff).max(1e-12);
+            let inv_g_t = 1.0 / g_t;
+            let d_pv = self.pure_div_pv(t_eff);
+
+            let base = si * n_int;
+            for j in 0..n_int {
+                let s = nodes[j + 1];
+                let x = s - d_pv;
+                if x <= 0.0 || s <= 0.0 {
+                    continue;
+                }
+                half_x_sq[base + j] = 0.5 * x * x;
+                let ln_xg = (x * inv_g_t).ln();
+                ln_x_over_g[base + j] = ln_xg;
+                if is_sticky_strike {
+                    y_ssvi_ref[base + j] = (ln_xg - ln_pure_ref).clamp(-y_clamp, y_clamp);
+                }
+            }
+        }
+
+        SharedAnchorGeom {
+            n_int,
+            eta: params.eta(),
+            rho: params.rho(),
+            gamma: params.gamma(),
+            denom_floor: self.config.denom_floor,
+            min_lv_sq: self.config.min_local_vol * self.config.min_local_vol,
+            max_lv_sq: self.config.max_local_vol * self.config.max_local_vol,
+            y_clamp,
+            sticky_rule: self.sticky_rule,
+            d_pv_0: self.d_pv_0,
+            step_t_eff,
+            half_x_sq,
+            ln_x_over_g,
+            y_ssvi_ref,
         }
     }
 

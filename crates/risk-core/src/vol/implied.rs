@@ -431,6 +431,8 @@ impl SsviParams {
     pub(crate) fn phi(self, theta: f64) -> f64 {
         if self.eta == 0.0 {
             0.0
+        } else if (self.gamma - 0.5).abs() < 1e-12 {
+            self.eta / (theta * (1.0 + theta)).sqrt()
         } else {
             self.eta * theta.powf(-self.gamma) * (1.0 + theta).powf(self.gamma - 1.0)
         }

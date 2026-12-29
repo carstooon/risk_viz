@@ -217,6 +217,84 @@ impl SpatialGrid {
     }
 }
 
+/// Precomputed interpolation weights for a fixed query spot on a [`SpatialGrid`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct QuerySpotInterp {
+    pub(crate) i: usize,
+    pub(crate) lin_t: f64,
+    pub(crate) h00: f64,
+    pub(crate) h10_h: f64,
+    pub(crate) h01: f64,
+    pub(crate) h11_h: f64,
+}
+
+impl QuerySpotInterp {
+    #[inline]
+    pub(crate) fn eval_linear(self, values: &[f64]) -> f64 {
+        values[self.i] + self.lin_t * (values[self.i + 1] - values[self.i])
+    }
+
+    #[inline]
+    pub(crate) fn eval_pchip(self, values: &[f64], slopes: &[f64]) -> f64 {
+        self.h00 * values[self.i]
+            + self.h10_h * slopes[self.i]
+            + self.h01 * values[self.i + 1]
+            + self.h11_h * slopes[self.i + 1]
+    }
+}
+
+impl SpatialGrid {
+    /// Precomputes interval indices and linear/PCHIP basis weights for `query_spots`.
+    pub(crate) fn build_query_interp(&self, query_spots: &[f64]) -> Vec<QuerySpotInterp> {
+        let n = self.nodes.len();
+        debug_assert!(n >= 2);
+        let x_first = self.nodes[0];
+        let x_last = self.nodes[n - 1];
+        let h_last = x_last - self.nodes[n - 2];
+
+        let mut out = Vec::with_capacity(query_spots.len());
+        for &s in query_spots {
+            let entry = if s <= x_first {
+                QuerySpotInterp {
+                    i: 0,
+                    lin_t: 0.0,
+                    h00: 1.0,
+                    h10_h: 0.0,
+                    h01: 0.0,
+                    h11_h: 0.0,
+                }
+            } else if s >= x_last {
+                let e = (s - x_last) / h_last;
+                QuerySpotInterp {
+                    i: n - 2,
+                    lin_t: 1.0 + e,
+                    h00: -e,
+                    h10_h: 0.0,
+                    h01: 1.0 + e,
+                    h11_h: 0.0,
+                }
+            } else {
+                let idx = self.nodes.partition_point(|&xk| xk < s);
+                let i = idx.saturating_sub(1).min(n - 2);
+                let h = self.nodes[i + 1] - self.nodes[i];
+                let t = (s - self.nodes[i]) / h;
+                let t2 = t * t;
+                let t3 = t2 * t;
+                QuerySpotInterp {
+                    i,
+                    lin_t: t,
+                    h00: 2.0 * t3 - 3.0 * t2 + 1.0,
+                    h10_h: (t3 - 2.0 * t2 + t) * h,
+                    h01: -2.0 * t3 + 3.0 * t2,
+                    h11_h: (t3 - t2) * h,
+                }
+            };
+            out.push(entry);
+        }
+        out
+    }
+}
+
 /// Mandatory knot metadata attached to an event time in the backward [`TimeGrid`].
 #[derive(Debug, Clone, Default)]
 pub struct TimeKnot {
@@ -524,5 +602,38 @@ mod tests {
         let mat_k = tg.maturity_knot().unwrap();
         assert!(mat_k.is_discrete_barrier);
         assert_eq!(mat_k.snapshot_indices, vec![3]);
+    }
+
+    #[test]
+    fn query_spot_interp_matches_linear_and_pchip_eval() {
+        use crate::pde::tridiag::{pchip_eval, pchip_slopes};
+
+        let grid = SpatialGrid::sinh_stretched(10.0, 200.0, 100.0, 0.15, 41).unwrap();
+        let ys: Vec<f64> = grid
+            .nodes
+            .iter()
+            .map(|&s| (s * 0.05).sin() + 0.02 * s)
+            .collect();
+        let mut slopes = vec![0.0; grid.len()];
+        pchip_slopes(&grid.nodes, &ys, &mut slopes);
+
+        let queries = [0.0, 10.0, 12.5, 55.3, 100.0, 147.8, 200.0, 235.0];
+        let interps = grid.build_query_interp(&queries);
+
+        for (&q, &interp) in queries.iter().zip(&interps) {
+            let lin_ref = grid.interp_linear(&ys, q);
+            let lin_got = interp.eval_linear(&ys);
+            assert!(
+                (lin_got - lin_ref).abs() < 1e-13,
+                "linear mismatch at q={q}: got {lin_got}, ref {lin_ref}"
+            );
+
+            let pchip_ref = pchip_eval(&grid.nodes, &ys, &slopes, q);
+            let pchip_got = interp.eval_pchip(&ys, &slopes);
+            assert!(
+                (pchip_got - pchip_ref).abs() < 1e-13,
+                "pchip mismatch at q={q}: got {pchip_got}, ref {pchip_ref}"
+            );
+        }
     }
 }
