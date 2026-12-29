@@ -855,3 +855,87 @@ fn reverse_convertible_includes_final_coupon_at_exact_expiry() {
         g_pde.pv
     );
 }
+
+#[test]
+fn effective_vol_bump_stays_below_tiny_vol_and_prices_cleanly() {
+    use crate::pde::solver::effective_vol_bump;
+
+    for vol in [5e-7, 2e-6, 1e-5, 1e-3, 0.20] {
+        let dvol = effective_vol_bump(vol);
+        assert!(dvol > 0.0, "dvol must be positive for vol={vol}: {dvol}");
+        assert!(
+            dvol <= 0.25 * vol,
+            "dvol must be <= 0.25 * vol for vol={vol}: dvol={dvol}"
+        );
+        assert!(
+            vol - dvol > 0.0,
+            "vol - dvol must remain positive for vol={vol}: dvol={dvol}"
+        );
+    }
+
+    let mkt = flat_market(100.0, 0.03, 0.0, 5e-7);
+    let call = Instrument::Vanilla {
+        option_type: OptionType::Call,
+        strike: Strike::new(100.0).unwrap(),
+        maturity: TimeToMaturity::new(0.5).unwrap(),
+    };
+    let g = price_instrument_pde(&call, &mkt, PdeConfig::interactive()).unwrap();
+    for val in [
+        g.pv, g.delta, g.gamma, g.vega, g.vanna, g.volga, g.charm, g.theta,
+    ] {
+        assert!(val.is_finite(), "non-finite Greek at tiny vol: {g:?}");
+    }
+    assert!(
+        g.vega >= -1e-9,
+        "expected non-negative vanilla call Vega, got {}",
+        g.vega
+    );
+}
+
+#[test]
+fn spot_vs_vol_vega_near_vol_sweep_floor_avoids_clamped_padding() {
+    use crate::vol::reference_local_vol_market;
+
+    let lv_mkt = reference_local_vol_market().unwrap();
+    let mut pf = Portfolio::new();
+    pf.add_position(
+        Instrument::Vanilla {
+            option_type: OptionType::Call,
+            strike: Strike::new(100.0).unwrap(),
+            maturity: TimeToMaturity::new(0.5).unwrap(),
+        },
+        1.0,
+    )
+    .unwrap();
+
+    // dv_axis = (0.012 - 0.002) / 6 = 0.001667, so min - dv_axis = 0.000333 lies in (1e-4, 1e-3).
+    let vol_axis = PositiveAxis::new(0.002, 0.012, 7).unwrap();
+    let axes = SurfaceAxes::SpotVsVol {
+        spot: PositiveAxis::new(90.0, 110.0, 5).unwrap(),
+        vol: vol_axis,
+        time_advance: TimeAdvance::ZERO,
+    };
+    let cfg = PdeConfig::interactive().with_sticky_rule(VolStickyRule::StickyLocalVol);
+    let surf = evaluate_pde_surface(&pf, &lv_mkt, &axes, RiskMetric::Vega, cfg).unwrap();
+
+    for iy in 0..surf.ny() {
+        for ix in 0..surf.nx() {
+            let v = surf.get(ix, iy).unwrap();
+            assert!(v.is_finite(), "non-finite Vega at ({ix}, {iy}): {v}");
+        }
+    }
+
+    // Compare ATM lowest vol row (ix = 2 => S = 100, iy = 0 => vol = 0.002) with direct PDE Vega.
+    let v_surf = f64::from(surf.get(2, 0).unwrap());
+    let mut mkt_low = lv_mkt.clone();
+    let iv_base = lv_mkt.vol_surface.as_ref().unwrap();
+    let iv_low = iv_base.with_parallel_vol_shift_floored(0.002 - iv_base.base_atm_vol_raw(), 1e-3);
+    mkt_low.flat_vol = Volatility::new(0.002).unwrap();
+    mkt_low = mkt_low.with_vol_surface(iv_low);
+    let g_ref = price_portfolio_pde_at_market(&pf, &mkt_low, cfg).unwrap();
+    assert!(
+        (v_surf - g_ref.vega).abs() < 1e-2,
+        "lowest vol row Vega mismatch: surf={v_surf}, direct={}",
+        g_ref.vega
+    );
+}

@@ -208,6 +208,48 @@ impl DividendDraft {
     }
 }
 
+/// Tracks independent UI validation, surface-worker, and Greeks-worker error messages so
+/// completing an unrelated background job never masks or clears another active error.
+#[derive(Debug, Default)]
+struct AppErrorState {
+    sync: Option<String>,
+    surface: Option<String>,
+    greeks: Option<String>,
+}
+
+impl AppErrorState {
+    fn set_sync_error(&mut self, msg: String) {
+        self.sync = Some(msg);
+    }
+
+    fn clear_sync_error(&mut self) {
+        self.sync = None;
+    }
+
+    fn set_surface_error(&mut self, msg: String) {
+        self.surface = Some(msg);
+    }
+
+    fn clear_surface_error(&mut self) {
+        self.surface = None;
+    }
+
+    fn set_greeks_error(&mut self, msg: String) {
+        self.greeks = Some(msg);
+    }
+
+    fn clear_greeks_error(&mut self) {
+        self.greeks = None;
+    }
+
+    fn active(&self) -> Option<&str> {
+        self.sync
+            .as_deref()
+            .or(self.surface.as_deref())
+            .or(self.greeks.as_deref())
+    }
+}
+
 /// Real-time 3D portfolio risk landscape application.
 pub struct RiskVizApp {
     base_market: MarketData,
@@ -236,7 +278,7 @@ pub struct RiskVizApp {
     last_mesh_ms: f64,
     smoothed_frame_ms: f64,
     last_frame_instant: Instant,
-    last_error: Option<String>,
+    errors: AppErrorState,
 }
 
 impl std::fmt::Debug for RiskVizApp {
@@ -312,7 +354,7 @@ impl RiskVizApp {
             last_mesh_ms: mesh_ms,
             smoothed_frame_ms: 16.6,
             last_frame_instant: Instant::now(),
-            last_error: None,
+            errors: AppErrorState::default(),
         })
     }
 
@@ -334,7 +376,7 @@ impl RiskVizApp {
                 true
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.errors.set_sync_error(err.to_string());
                 false
             }
         }
@@ -348,6 +390,7 @@ impl RiskVizApp {
         if !self.sync_effective_market() {
             return;
         }
+        self.errors.clear_sync_error();
         self.latest_job_id = self.latest_job_id.saturating_add(1);
         self.worker.submit(ComputeRequest {
             job_id: self.latest_job_id,
@@ -366,8 +409,11 @@ impl RiskVizApp {
             self.completed_job_id = self.completed_job_id.max(resp.job_id);
             if let Some(greeks_res) = resp.start_greeks {
                 match greeks_res {
-                    Ok(g) => self.start_greeks = g,
-                    Err(err) => self.last_error = Some(err),
+                    Ok(g) => {
+                        self.start_greeks = g;
+                        self.errors.clear_greeks_error();
+                    }
+                    Err(err) => self.errors.set_greeks_error(err),
                 }
             }
             latest_surface_result = Some(resp.surface_result);
@@ -381,7 +427,7 @@ impl RiskVizApp {
                     self.surface_market = ready.market;
                     self.last_lv_diag = ready.lv_diag;
                     self.last_compute_ms = ready.compute_ms;
-                    self.last_error = None;
+                    self.errors.clear_surface_error();
                     if ready.mesh_options == self.display.mesh_options {
                         self.mesh = ready.mesh;
                         self.last_mesh_ms = ready.mesh_ms;
@@ -391,7 +437,7 @@ impl RiskVizApp {
                     }
                 }
                 Err(err) => {
-                    self.last_error = Some(err);
+                    self.errors.set_surface_error(err);
                 }
             }
         }
@@ -416,7 +462,7 @@ impl RiskVizApp {
                 self.enqueue_compute(true);
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.errors.set_sync_error(err.to_string());
             }
         }
     }
@@ -509,7 +555,7 @@ impl RiskVizApp {
 
                     self.draw_display_controls(ui);
 
-                    if let Some(err) = &self.last_error {
+                    if let Some(err) = self.errors.active() {
                         ui.add_space(6.0);
                         ui.colored_label(Color32::from_rgb(240, 90, 90), format!("Error: {err}"));
                     }
@@ -1005,7 +1051,7 @@ impl RiskVizApp {
                                     DividendDraft::from_schedule(&ref_mkt.dividends);
                                 changed = true;
                             }
-                            Err(err) => self.last_error = Some(err.to_string()),
+                            Err(err) => self.errors.set_sync_error(err.to_string()),
                         }
                     }
                 });
@@ -1029,7 +1075,7 @@ impl RiskVizApp {
             match CashDividend::new(row.ex_time, row.amount) {
                 Ok(d) => divs.push(d),
                 Err(err) => {
-                    self.last_error = Some(err.to_string());
+                    self.errors.set_sync_error(err.to_string());
                     return;
                 }
             }
@@ -1042,7 +1088,7 @@ impl RiskVizApp {
                 self.rebuild_portfolio_and_surface();
             }
             Err(err) => {
-                self.last_error = Some(err.to_string());
+                self.errors.set_sync_error(err.to_string());
             }
         }
     }
@@ -1252,7 +1298,7 @@ impl RiskVizApp {
                     .reset_to_exotic_reference(&self.effective_market, pde_cfg)
                 {
                     Ok(()) => self.rebuild_portfolio_and_surface(),
-                    Err(err) => self.last_error = Some(err.to_string()),
+                    Err(err) => self.errors.set_sync_error(err.to_string()),
                 }
             }
         });
@@ -1434,4 +1480,32 @@ pub(crate) fn compute_surface(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
     Ok((surface, elapsed_ms))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppErrorState;
+
+    #[test]
+    fn error_state_preserves_greeks_error_when_surface_clears() {
+        let mut errors = AppErrorState::default();
+        errors.set_greeks_error("greeks failed".to_owned());
+        errors.clear_surface_error();
+        assert_eq!(errors.active(), Some("greeks failed"));
+
+        errors.clear_greeks_error();
+        assert_eq!(errors.active(), None);
+    }
+
+    #[test]
+    fn error_state_preserves_sync_error_across_worker_clears() {
+        let mut errors = AppErrorState::default();
+        errors.set_sync_error("invalid dividend".to_owned());
+        errors.clear_surface_error();
+        errors.clear_greeks_error();
+        assert_eq!(errors.active(), Some("invalid dividend"));
+
+        errors.clear_sync_error();
+        assert_eq!(errors.active(), None);
+    }
 }

@@ -36,6 +36,8 @@ use crate::{
 
 pub(super) const TIME_TOL: f64 = 1e-12;
 const DEFAULT_VOL_BUMP: f64 = 5e-4;
+pub(crate) const VOL_SWEEP_FLOOR: f64 = 1e-3;
+pub(crate) const VOL_BUMP_FLOOR: f64 = 1e-4;
 
 #[derive(Clone, Copy)]
 pub(super) enum TerminalPayoff {
@@ -594,7 +596,7 @@ pub(crate) fn precompute_shifted_ivs(
     let base_iv = surface.iv_surface();
     let base_atm = base_iv.base_atm_vol_raw();
     vols.iter()
-        .map(|&sigma| base_iv.with_parallel_vol_shift_floored(sigma - base_atm, 1e-3))
+        .map(|&sigma| base_iv.with_parallel_vol_shift_floored(sigma - base_atm, VOL_SWEEP_FLOOR))
         .collect()
 }
 
@@ -1212,10 +1214,10 @@ pub(crate) fn solve_instrument_vol_bumps(
         PdeVol::Local { surface, .. } => {
             let iv_dn = surface
                 .iv_surface()
-                .with_parallel_vol_shift_floored(-dvol, 1e-4);
+                .with_parallel_vol_shift_floored(-dvol, VOL_BUMP_FLOOR);
             let iv_up = surface
                 .iv_surface()
-                .with_parallel_vol_shift_floored(dvol, 1e-4);
+                .with_parallel_vol_shift_floored(dvol, VOL_BUMP_FLOOR);
             Some((
                 surface.with_iv_surface(iv_dn),
                 surface.with_iv_surface(iv_up),
@@ -1227,7 +1229,7 @@ pub(crate) fn solve_instrument_vol_bumps(
         (PdeVol::Local { ref_vol, .. }, Some((lv_dn, lv_up))) => (
             PdeVol::Local {
                 surface: lv_dn,
-                ref_vol: (*ref_vol - dvol).max(1e-4),
+                ref_vol: (*ref_vol - dvol).max(VOL_BUMP_FLOOR),
             },
             PdeVol::Local {
                 surface: lv_up,
@@ -1308,7 +1310,11 @@ pub(crate) fn solve_instrument_vol_bumps(
 /// Effective vol bump step used by [`solve_instrument_vol_bumps`].
 #[inline]
 pub(crate) fn effective_vol_bump(vol: f64) -> f64 {
-    DEFAULT_VOL_BUMP.min(vol * 0.25).max(1e-6)
+    if !vol.is_finite() || vol <= 0.0 {
+        DEFAULT_VOL_BUMP
+    } else {
+        DEFAULT_VOL_BUMP.min(vol * 0.25)
+    }
 }
 
 fn scale_snapshot_set(set: &mut PdeSnapshotSet, scale: f64) {
@@ -2877,10 +2883,10 @@ pub(crate) fn solve_time_surface_sticky_anchors(
     let dvol = effective_vol_bump(base_atm);
     let iv_dn = base_lv
         .iv_surface()
-        .with_parallel_vol_shift_floored(-dvol, 1e-4);
+        .with_parallel_vol_shift_floored(-dvol, VOL_BUMP_FLOOR);
     let iv_up = base_lv
         .iv_surface()
-        .with_parallel_vol_shift_floored(dvol, 1e-4);
+        .with_parallel_vol_shift_floored(dvol, VOL_BUMP_FLOOR);
     let ref_vol = base_lv.representative_vol();
     let plan_market = PdeMarket {
         vol: PdeVol::Flat(if need_vol_fd { ref_vol + dvol } else { ref_vol }),
@@ -3233,12 +3239,12 @@ pub(crate) fn price_live_instruments_pde_parallel(
             Some(
                 lv_surf
                     .iv_surface()
-                    .with_parallel_vol_shift_floored(-dvol, 1e-4),
+                    .with_parallel_vol_shift_floored(-dvol, VOL_BUMP_FLOOR),
             ),
             Some(
                 lv_surf
                     .iv_surface()
-                    .with_parallel_vol_shift_floored(dvol, 1e-4),
+                    .with_parallel_vol_shift_floored(dvol, VOL_BUMP_FLOOR),
             ),
         ),
     };

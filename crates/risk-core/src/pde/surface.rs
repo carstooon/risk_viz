@@ -12,10 +12,11 @@ use crate::{
         config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
         make_pde_mkt, needs_sticky_anchor_chain_rule,
         solver::{
-            MultiAnchorSweepSpec, MultiAnchorSweepTarget, VolSweepSpec, VolSweepTarget,
-            accumulate_instrument_vol_sweep_frozen, accumulate_portfolio_vol_sweep_multi_anchor,
-            effective_vol_bump, precompute_shifted_ivs, solve_instrument_snapshots,
-            solve_instrument_vol_bumps, solve_time_surface_sticky_anchors,
+            MultiAnchorSweepSpec, MultiAnchorSweepTarget, VOL_SWEEP_FLOOR, VolSweepSpec,
+            VolSweepTarget, accumulate_instrument_vol_sweep_frozen,
+            accumulate_portfolio_vol_sweep_multi_anchor, effective_vol_bump,
+            precompute_shifted_ivs, solve_instrument_snapshots, solve_instrument_vol_bumps,
+            solve_time_surface_sticky_anchors,
         },
         tridiag::NaturalCubicSplinePlan,
     },
@@ -24,6 +25,13 @@ use crate::{
     types::{Spot, TimeAdvance, Volatility},
     vol::local_vol::LocalVolSurface,
 };
+
+const MAX_PADDED_VOL_STEP: f64 = 0.015;
+
+#[inline]
+fn can_use_padded_vol_fd(vol_axis: PositiveAxis, dv_axis: f64) -> bool {
+    dv_axis <= MAX_PADDED_VOL_STEP && (vol_axis.min() - dv_axis) > VOL_SWEEP_FLOOR
+}
 
 /// Evaluates a 2D [`RiskSurface`] across a [`Portfolio`] using the 1D PDE engine.
 ///
@@ -145,7 +153,7 @@ fn eval_spot_vs_vol_single_anchor_f64(
     };
     if !need_vol_fd {
         eval_spot_vs_vol_base_frozen_f64(ctx, metrics)
-    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
+    } else if can_use_padded_vol_fd(vol_axis, dv_axis) {
         eval_spot_vs_vol_padded_f64(ctx, metrics, vol_axis, dv_axis)
     } else {
         eval_spot_vs_vol_direct_f64(ctx, metrics)
@@ -224,7 +232,7 @@ fn eval_spot_vs_vol_sticky_anchors(
         };
         accumulate_portfolio_vol_sweep_multi_anchor(&live_items, spec, &mut target)?;
         out_grids
-    } else if dv_axis <= 0.015 && (vol_axis.min() - dv_axis) > 1e-4 {
+    } else if can_use_padded_vol_fd(vol_axis, dv_axis) {
         let mut ext_vols = Vec::with_capacity(ny + 2);
         ext_vols.push(vol_axis.min() - dv_axis);
         ext_vols.extend_from_slice(ctx.vols);
@@ -358,9 +366,9 @@ fn eval_spot_vs_vol_sticky_anchors(
     let point_weights = spline_plan.precompute_point_weights(ctx.spots)?;
     let mut values = vec![0.0_f32; total_cells];
 
-    values.par_chunks_mut(nx).enumerate().for_each_init(
+    values.par_chunks_mut(nx).enumerate().try_for_each_init(
         || vec![0.0_f64; m_count],
-        |ys, (iy, out_row)| {
+        |ys, (iy, out_row)| -> Result<(), DomainError> {
             let row = iy * nx;
             for (ix, (&s, w)) in ctx.spots.iter().zip(&point_weights).enumerate() {
                 let cell = row + ix;
@@ -378,16 +386,15 @@ fn eval_spot_vs_vol_sticky_anchors(
                     s,
                     1.0,
                     &mut eval_jet,
-                )
-                .unwrap_or(0.0)
-                    + det_const;
+                )? + det_const;
                 if has_expired_pv {
                     v += expired_row[ix];
                 }
                 out_row[ix] = v as f32;
             }
+            Ok(())
         },
-    );
+    )?;
     Ok(values)
 }
 
@@ -674,7 +681,7 @@ fn eval_single_vol_row_fd(
     let nx = ctx.spots.len();
     let shifted_lv = ctx
         .local_vol
-        .map(|lv| lv.shift_parallel_to_vol(sigma, 1e-3));
+        .map(|lv| lv.shift_parallel_to_vol(sigma, VOL_SWEEP_FLOOR));
     let pde_vol = match shifted_lv.as_ref() {
         None => PdeVol::Flat(sigma),
         Some(lv) => PdeVol::Local {
@@ -808,7 +815,7 @@ fn eval_pde_spot_vs_time(
     let sigma = vol.value();
     let shifted_lv = build_local_vol(market, config)?.map(|lv| {
         if (sigma - lv.iv_surface().base_atm_vol_raw()).abs() > 1e-12 {
-            lv.shift_parallel_to_vol(sigma, 1e-3)
+            lv.shift_parallel_to_vol(sigma, VOL_SWEEP_FLOOR)
         } else {
             lv
         }
@@ -1067,7 +1074,7 @@ fn eval_spot_vs_time_sticky_anchors(
     let shares = portfolio.underlying_shares();
     let mut values = vec![0.0_f32; total_cells];
 
-    values.par_chunks_mut(nx).enumerate().for_each_init(
+    values.par_chunks_mut(nx).enumerate().try_for_each_init(
         || {
             (
                 vec![0.0; m_count],
@@ -1075,7 +1082,7 @@ fn eval_spot_vs_time_sticky_anchors(
                 vec![0.0; m_count - 2],
             )
         },
-        |(ys, m_coeffs, d_prime), (iy, out_row)| {
+        |(ys, m_coeffs, d_prime), (iy, out_row)| -> Result<(), DomainError> {
             let t = times[iy];
             let g_t = base_lv.pure_growth(t).max(1e-6);
             let d_pv_t = base_lv.pure_div_pv(t);
@@ -1106,8 +1113,7 @@ fn eval_spot_vs_time_sticky_anchors(
                     Ok(spline_plan.eval_jet(ys, m_coeffs, a_query))
                 };
                 let mut v =
-                    combine_sticky_anchor_metric(metric, cash, shares, s, inv_g, &mut eval_jet)
-                        .unwrap_or(0.0)
+                    combine_sticky_anchor_metric(metric, cash, shares, s, inv_g, &mut eval_jet)?
                         + det_bond;
                 if need_det_pv {
                     for pos in portfolio.positions() {
@@ -1118,7 +1124,8 @@ fn eval_spot_vs_time_sticky_anchors(
                 }
                 out_row[ix] = v as f32;
             }
+            Ok(())
         },
-    );
+    )?;
     Ok(values)
 }
