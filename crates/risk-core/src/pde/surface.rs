@@ -8,17 +8,20 @@ use crate::{
     instrument::{AdvancedInstrument, Instrument, Portfolio, Position},
     market::MarketData,
     pde::{
-        TIME_TOL, build_local_vol,
+        TIME_TOL,
+        batch::{TimeSurfaceAnchorRequest, solve_time_surface_sticky_anchors},
+        build_local_vol,
         config::{PdeConfig, PdeMarket, PdeSnapshotSet, PdeVol, PdeWorkspace, SnapshotMask},
         make_pde_mkt, needs_sticky_anchor_chain_rule,
         solver::{
-            MultiAnchorSweepSpec, MultiAnchorSweepTarget, VOL_SWEEP_FLOOR, VolSweepSpec,
-            VolSweepTarget, accumulate_instrument_vol_sweep_frozen,
-            accumulate_portfolio_vol_sweep_multi_anchor, effective_vol_bump,
-            precompute_shifted_ivs, solve_instrument_snapshots, solve_instrument_vol_bumps,
-            solve_time_surface_sticky_anchors,
+            VOL_SWEEP_FLOOR, effective_vol_bump, precompute_shifted_ivs,
+            solve_instrument_snapshots, solve_instrument_vol_bumps,
         },
         tridiag::NaturalCubicSplinePlan,
+        vol_sweep::{
+            MultiAnchorSweepSpec, MultiAnchorSweepTarget, VolSweepSpec, VolSweepTarget,
+            accumulate_instrument_vol_sweep_frozen, accumulate_portfolio_vol_sweep_multi_anchor,
+        },
     },
     portfolio::RiskMetric,
     surface::{NonNegativeAxis, PositiveAxis, RiskSurface, SurfaceAxes, build_surface},
@@ -1053,16 +1056,16 @@ fn eval_spot_vs_time_sticky_anchors(
             ref_vol: base_lv.representative_vol(),
         },
     );
-    let per_anchor = solve_time_surface_sticky_anchors(
-        portfolio.positions(),
-        base_mkt,
+    let per_anchor = solve_time_surface_sticky_anchors(&TimeSurfaceAnchorRequest {
+        positions: portfolio.positions(),
+        base_market: base_mkt,
         base_lv,
-        &anchor_lvs,
+        anchor_lvs: &anchor_lvs,
         spots,
         times,
-        needed,
+        metrics: needed,
         config,
-    )?;
+    })?;
 
     // Deterministic ReverseConvertible bond/coupon and expired payoff contributions are
     // anchor-independent so they are added directly once after spline evaluation.

@@ -432,6 +432,88 @@ fn build_step_view_x4<'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct ScalarStepParams {
+    theta: f64,
+    theta_prime: f64,
+    phi: f64,
+    rho: f64,
+    lambda: f64,
+    denom_floor: f64,
+    min_lv_sq: f64,
+    max_lv_sq: f64,
+}
+
+impl ScalarStepParams {
+    #[inline]
+    fn from_meta(meta: StepViewMeta, iv: &ImpliedVolSurface) -> Self {
+        let atm = iv.atm_curve();
+        let theta = atm.total_variance_raw(meta.t_eff).max(THETA_FLOOR);
+        let theta_prime = atm.forward_variance_raw(meta.t_eff);
+        let phi = if meta.eta == 0.0 {
+            0.0
+        } else {
+            iv.params().phi(theta)
+        };
+        let lambda = (1.0 - meta.gamma) / (1.0 + theta);
+        Self {
+            theta,
+            theta_prime,
+            phi,
+            rho: meta.rho,
+            lambda,
+            denom_floor: meta.denom_floor,
+            min_lv_sq: meta.min_lv_sq,
+            max_lv_sq: meta.max_lv_sq,
+        }
+    }
+}
+
+#[inline]
+fn eval_diffusion_node_scalar(p: &ScalarStepParams, yd: f64, ys: f64, h: f64) -> f64 {
+    let jet = eval_ssvi_jet_from_slice(ys, p.theta, p.theta_prime, p.phi, p.rho, p.lambda);
+    let g = ImpliedVolSurface::butterfly_denom(yd, jet);
+    let pure_var = (jet.dw_dt.max(0.0) / g.max(p.denom_floor)).clamp(p.min_lv_sq, p.max_lv_sq);
+    pure_var * h
+}
+
+#[inline]
+fn eval_step_diffusion_from_slices(
+    meta: StepViewMeta,
+    iv: &ImpliedVolSurface,
+    hx2: &[f64],
+    y_dup: &[f64],
+    y_ssvi: Option<&[f64]>,
+    out: &mut [f64],
+) {
+    let p = ScalarStepParams::from_meta(meta, iv);
+    if meta.eta == 0.0 {
+        let clamped_var = p.theta_prime.max(0.0).clamp(p.min_lv_sq, p.max_lv_sq);
+        for (a_out, &h) in out.iter_mut().zip(hx2) {
+            *a_out = clamped_var * h;
+        }
+        return;
+    }
+
+    if let Some(y_s) = y_ssvi {
+        for (((a_out, &h), &yd), &ys) in out.iter_mut().zip(hx2).zip(y_dup).zip(y_s) {
+            *a_out = if h == 0.0 {
+                0.0
+            } else {
+                eval_diffusion_node_scalar(&p, yd, ys, h)
+            };
+        }
+    } else {
+        for ((a_out, &h), &yd) in out.iter_mut().zip(hx2).zip(y_dup) {
+            *a_out = if h == 0.0 {
+                0.0
+            } else {
+                eval_diffusion_node_scalar(&p, yd, yd, h)
+            };
+        }
+    }
+}
+
 /// Precomputed volatility-independent pure-spot geometry (`half_x_sq`, `y_dupire`, optional
 /// `y_ssvi`) for a frozen `(SpatialGrid, TimeGrid)` across all rows of a `SpotVsVol` sweep.
 #[derive(Debug, Clone)]
@@ -461,55 +543,30 @@ impl FrozenLocalVolGeom {
         iv: &ImpliedVolSurface,
         out_a: &mut [f64],
     ) {
-        let t_eff = self.step_t_eff[step_idx];
-        let atm = iv.atm_curve();
-        let params = iv.params();
-        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
-        let theta_prime = atm.forward_variance_raw(t_eff);
-
         let row_start = step_idx * self.n_int;
         let row_end = row_start + self.n_int;
-        let hx2 = &self.half_x_sq[row_start..row_end];
-        let out = &mut out_a[..self.n_int];
-
-        if self.eta == 0.0 {
-            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
-            for (a_out, &h) in out.iter_mut().zip(hx2) {
-                *a_out = clamped_var * h;
-            }
-            return;
-        }
-
-        let phi = params.phi(theta);
-        let lambda = (1.0 - self.gamma) / (1.0 + theta);
-        let y_dup = &self.y_dupire[row_start..row_end];
-
-        if self.has_distinct_y_ssvi {
-            let y_s = &self.y_ssvi[row_start..row_end];
-            for (((a_out, &h), &yd), &ys) in out.iter_mut().zip(hx2).zip(y_dup).zip(y_s) {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
-            }
+        let y_ssvi = if self.has_distinct_y_ssvi {
+            Some(&self.y_ssvi[row_start..row_end])
         } else {
-            for ((a_out, &h), &yd) in out.iter_mut().zip(hx2).zip(y_dup) {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
-            }
-        }
+            None
+        };
+        let meta = StepViewMeta {
+            eta: self.eta,
+            rho: self.rho,
+            gamma: self.gamma,
+            denom_floor: self.denom_floor,
+            min_lv_sq: self.min_lv_sq,
+            max_lv_sq: self.max_lv_sq,
+            t_eff: self.step_t_eff[step_idx],
+        };
+        eval_step_diffusion_from_slices(
+            meta,
+            iv,
+            &self.half_x_sq[row_start..row_end],
+            &self.y_dupire[row_start..row_end],
+            y_ssvi,
+            &mut out_a[..self.n_int],
+        );
     }
 
     #[inline]
@@ -634,11 +691,16 @@ impl SharedAnchorGeom {
         iv: &ImpliedVolSurface,
         out_a: &mut [f64],
     ) {
-        let t_eff = self.step_t_eff[step_idx];
-        let atm = iv.atm_curve();
-        let params = iv.params();
-        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
-        let theta_prime = atm.forward_variance_raw(t_eff);
+        let meta = StepViewMeta {
+            eta: self.eta,
+            rho: self.rho,
+            gamma: self.gamma,
+            denom_floor: self.denom_floor,
+            min_lv_sq: self.min_lv_sq,
+            max_lv_sq: self.max_lv_sq,
+            t_eff: self.step_t_eff[step_idx],
+        };
+        let p = ScalarStepParams::from_meta(meta, iv);
 
         let row_start = step_idx * self.n_int;
         let row_end = row_start + self.n_int;
@@ -646,15 +708,13 @@ impl SharedAnchorGeom {
         let out = &mut out_a[..self.n_int];
 
         if self.eta == 0.0 {
-            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
+            let clamped_var = p.theta_prime.max(0.0).clamp(p.min_lv_sq, p.max_lv_sq);
             for (a_out, &h) in out.iter_mut().zip(hx2) {
                 *a_out = clamped_var * h;
             }
             return;
         }
 
-        let phi = params.phi(theta);
-        let lambda = (1.0 - self.gamma) / (1.0 + theta);
         let ln_pure_a = (anchor_spot - self.d_pv_0).max(1e-12).ln();
         let y_clamp = self.y_clamp;
         let ln_xg_row = &self.ln_x_over_g[row_start..row_end];
@@ -663,29 +723,21 @@ impl SharedAnchorGeom {
             let y_s_row = &self.y_ssvi_ref[row_start..row_end];
             for (((a_out, &h), &ln_xg), &ys) in out.iter_mut().zip(hx2).zip(ln_xg_row).zip(y_s_row)
             {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
-                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
+                *a_out = if h == 0.0 {
+                    0.0
+                } else {
+                    let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
+                    eval_diffusion_node_scalar(&p, yd, ys, h)
+                };
             }
         } else {
             for ((a_out, &h), &ln_xg) in out.iter_mut().zip(hx2).zip(ln_xg_row) {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
-                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
+                *a_out = if h == 0.0 {
+                    0.0
+                } else {
+                    let yd = (ln_xg - ln_pure_a).clamp(-y_clamp, y_clamp);
+                    eval_diffusion_node_scalar(&p, yd, yd, h)
+                };
             }
         }
     }
@@ -700,55 +752,30 @@ impl SharedAnchorGeom {
         iv: &ImpliedVolSurface,
         out_a: &mut [f64],
     ) {
-        let t_eff = self.step_t_eff[step_idx];
-        let atm = iv.atm_curve();
-        let params = iv.params();
-        let theta = atm.total_variance_raw(t_eff).max(THETA_FLOOR);
-        let theta_prime = atm.forward_variance_raw(t_eff);
-
         let row_start = step_idx * self.n_int;
         let row_end = row_start + self.n_int;
-        let hx2 = &self.half_x_sq[row_start..row_end];
-        let out = &mut out_a[..self.n_int];
-
-        if self.eta == 0.0 {
-            let clamped_var = theta_prime.max(0.0).clamp(self.min_lv_sq, self.max_lv_sq);
-            for (a_out, &h) in out.iter_mut().zip(hx2) {
-                *a_out = clamped_var * h;
-            }
-            return;
-        }
-
-        let phi = params.phi(theta);
-        let lambda = (1.0 - self.gamma) / (1.0 + theta);
-        let y_dup = &y_dupire[row_start..row_end];
-
-        if self.sticky_rule == VolStickyRule::StickyStrike {
-            let y_s = &self.y_ssvi_ref[row_start..row_end];
-            for (((a_out, &h), &yd), &ys) in out.iter_mut().zip(hx2).zip(y_dup).zip(y_s) {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let jet = eval_ssvi_jet_from_slice(ys, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
-            }
+        let y_ssvi = if self.sticky_rule == VolStickyRule::StickyStrike {
+            Some(&self.y_ssvi_ref[row_start..row_end])
         } else {
-            for ((a_out, &h), &yd) in out.iter_mut().zip(hx2).zip(y_dup) {
-                if h == 0.0 {
-                    *a_out = 0.0;
-                    continue;
-                }
-                let jet = eval_ssvi_jet_from_slice(yd, theta, theta_prime, phi, self.rho, lambda);
-                let g = ImpliedVolSurface::butterfly_denom(yd, jet);
-                let pure_var = (jet.dw_dt.max(0.0) / g.max(self.denom_floor))
-                    .clamp(self.min_lv_sq, self.max_lv_sq);
-                *a_out = pure_var * h;
-            }
-        }
+            None
+        };
+        let meta = StepViewMeta {
+            eta: self.eta,
+            rho: self.rho,
+            gamma: self.gamma,
+            denom_floor: self.denom_floor,
+            min_lv_sq: self.min_lv_sq,
+            max_lv_sq: self.max_lv_sq,
+            t_eff: self.step_t_eff[step_idx],
+        };
+        eval_step_diffusion_from_slices(
+            meta,
+            iv,
+            &self.half_x_sq[row_start..row_end],
+            &y_dupire[row_start..row_end],
+            y_ssvi,
+            &mut out_a[..self.n_int],
+        );
     }
 
     #[inline]

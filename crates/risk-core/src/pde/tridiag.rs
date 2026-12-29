@@ -468,8 +468,7 @@ pub(crate) fn pchip_slopes_grid(grid: &SpatialGrid, ys: &[f64], slopes: &mut [f6
     let mut d0 = (ys[1] - ys[0]) * grid.inv_h0;
     let d_first = d0;
     let mut d_second = d0;
-    let mut d_penult = d0;
-    let mut d_last = d0;
+    let mut d_prev = d0;
 
     for (j, w) in grid.pchip_weights.iter().enumerate() {
         let i = j + 1;
@@ -482,8 +481,7 @@ pub(crate) fn pchip_slopes_grid(grid: &SpatialGrid, ys: &[f64], slopes: &mut [f6
         } else {
             (d0 * d1) / (w.a1 * d1 + w.a2 * d0)
         };
-        d_penult = d0;
-        d_last = d1;
+        d_prev = d0;
         d0 = d1;
     }
 
@@ -493,7 +491,7 @@ pub(crate) fn pchip_slopes_grid(grid: &SpatialGrid, ys: &[f64], slopes: &mut [f6
 
     let hn = xs[n - 1] - xs[n - 2];
     let hm = xs[n - 2] - xs[n - 3];
-    slopes[n - 1] = pchip_endpoint_slope(hn, hm, d_last, d_penult);
+    slopes[n - 1] = pchip_endpoint_slope(hn, hm, d0, d_prev);
 }
 
 /// Computes Fritsch-Carlson / Brodlie monotone PCHIP slopes simultaneously across 4 AoSoA-4 lanes
@@ -519,8 +517,7 @@ pub(crate) fn pchip_slopes_x4<S: Simd>(
     let mut d0 = (f64x4::simd_from(simd, ys[1]) - f64x4::simd_from(simd, ys[0])) * grid.inv_h0;
     let d_first: [f64; 4] = d0.into();
     let mut d_second = d_first;
-    let mut d_penult = d_first;
-    let mut d_last = d_first;
+    let mut d_prev = d0;
     let mut y_curr = f64x4::simd_from(simd, ys[1]);
 
     for (j, w) in grid.pchip_weights.iter().enumerate() {
@@ -537,11 +534,13 @@ pub(crate) fn pchip_slopes_x4<S: Simd>(
         let denom = a1.mul_add(d1, a2 * d0);
         // `select` masks out any 0/0 NaN on lanes where `d0 * d1 <= 0.0`.
         slopes[i] = same_sign.select(prod / denom, zero_v).into();
-        d_penult = d0.into();
-        d_last = d1.into();
+        d_prev = d0;
         d0 = d1;
         y_curr = y_next;
     }
+
+    let d_penult: [f64; 4] = d_prev.into();
+    let d_last: [f64; 4] = d0.into();
 
     let h0 = xs[1] - xs[0];
     let h1 = xs[2] - xs[1];
@@ -609,15 +608,18 @@ pub fn pchip_eval(xs: &[f64], ys: &[f64], slopes: &[f64], x: f64) -> f64 {
 /// at a fixed query coordinate as three dot products against knot values `ys`.
 #[derive(Debug, Clone)]
 pub struct SplinePointWeights {
-    pub val: Vec<f64>,
-    pub d1: Vec<f64>,
-    pub d2: Vec<f64>,
+    val: Vec<f64>,
+    d1: Vec<f64>,
+    d2: Vec<f64>,
 }
 
 impl SplinePointWeights {
     /// Evaluates `(val, d1, d2)` via dot products against knot values `ys`.
     #[inline]
     pub fn eval_jet(&self, ys: &[f64]) -> (f64, f64, f64) {
+        debug_assert_eq!(ys.len(), self.val.len());
+        debug_assert_eq!(ys.len(), self.d1.len());
+        debug_assert_eq!(ys.len(), self.d2.len());
         let mut v = 0.0;
         let mut d1 = 0.0;
         let mut d2 = 0.0;

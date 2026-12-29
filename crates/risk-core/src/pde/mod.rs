@@ -1,14 +1,17 @@
 //! Public 1D finite-difference PDE pricing, Greeks, parallel `RiskSurface` evaluation,
 //! and canonical exotic issuer portfolio presets.
 
+mod batch;
 pub mod config;
 pub mod grid;
+mod problem;
 mod simd_x4;
-pub mod solver;
+mod solver;
 pub mod surface;
 #[cfg(test)]
 mod tests;
 pub mod tridiag;
+mod vol_sweep;
 
 use crate::{
     DomainError,
@@ -23,9 +26,9 @@ use crate::{
     vol::local_vol::{LocalVolSurface, VolStickyRule},
 };
 
+use batch::price_live_instruments_pde_parallel;
 pub use config::{DividendPolicy, PdeConfig, PdeWorkspace};
 use config::{PdeMarket, PdeVol};
-use solver::price_live_instruments_pde_parallel;
 pub use surface::evaluate_pde_surface;
 
 pub(crate) const TIME_TOL: f64 = 1e-12;
