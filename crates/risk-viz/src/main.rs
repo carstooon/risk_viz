@@ -1,4 +1,5 @@
 //! `risk-viz`: Interactive 3D real-time portfolio risk landscape visualizer (`eframe` + `wgpu`).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod camera;
