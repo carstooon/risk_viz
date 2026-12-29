@@ -8,6 +8,7 @@ mod methodology;
 mod overlay;
 mod portfolio_manager;
 mod renderer;
+mod worker;
 
 use eframe::egui;
 
@@ -37,7 +38,7 @@ fn main() -> eframe::Result {
             if let Some(wgpu_state) = &cc.wgpu_render_state {
                 init_render_resources(wgpu_state, DEPTH_BUFFER_BITS, u32::from(MSAA_SAMPLES));
             }
-            let app = RiskVizApp::try_new()?;
+            let app = RiskVizApp::try_new(cc.egui_ctx.clone())?;
             Ok(Box::new(app))
         }),
     )

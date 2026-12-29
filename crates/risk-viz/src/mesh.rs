@@ -184,23 +184,40 @@ pub fn build_surface_mesh(surface: &RiskSurface, options: MeshOptions) -> Surfac
 
 /// Computes a positive `[min, max]` display range (`max > min`) for sequential volatility surfaces.
 fn compute_sequential_range(values: &[f32], clamp_outliers: bool) -> (f32, f32) {
-    let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
-    if finite.is_empty() {
-        return (0.0, 1.0);
-    }
-    let (mut lo, mut hi) = if clamp_outliers && finite.len() >= 10 {
-        let lo_idx = ((finite.len() - 1) * 15) / 1000;
-        let hi_idx = ((finite.len() - 1) * 985) / 1000;
-        let (_, lo_v, _) = finite.select_nth_unstable_by(lo_idx, f32::total_cmp);
-        let lo_val = *lo_v;
-        let (_, hi_v, _) = finite.select_nth_unstable_by(hi_idx, f32::total_cmp);
-        (lo_val, *hi_v)
+    let (mut lo, mut hi) = if clamp_outliers {
+        let mut finite: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+        if finite.is_empty() {
+            return (0.0, 1.0);
+        }
+        if finite.len() >= 10 {
+            let lo_idx = ((finite.len() - 1) * 15) / 1000;
+            let hi_idx = ((finite.len() - 1) * 985) / 1000;
+            let (_, lo_v, _) = finite.select_nth_unstable_by(lo_idx, f32::total_cmp);
+            let lo_val = *lo_v;
+            let (_, hi_v, _) = finite.select_nth_unstable_by(hi_idx, f32::total_cmp);
+            (lo_val, *hi_v)
+        } else {
+            let mut min_v = f32::INFINITY;
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in &finite {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            (min_v, max_v)
+        }
     } else {
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
-        for &v in &finite {
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
+        let mut found_finite = false;
+        for &v in values {
+            if v.is_finite() {
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+                found_finite = true;
+            }
+        }
+        if !found_finite {
+            return (0.0, 1.0);
         }
         (min_v, max_v)
     };

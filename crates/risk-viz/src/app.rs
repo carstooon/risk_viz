@@ -22,6 +22,7 @@ use crate::overlay::{
 };
 use crate::portfolio_manager::{PortfolioManager, PortfolioPreset};
 use crate::renderer::{CameraUniform, SurfacePaintCallback};
+use crate::worker::{ComputeRequest, ComputeWorker, ReadySurface};
 
 /// Active tab in the left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -78,11 +79,11 @@ impl DividendTailMode {
 
 /// Scenario parameters whose changes require re-evaluating the `risk-core` surface.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct ComputeParams {
-    engine: EngineChoice,
+pub(crate) struct ComputeParams {
+    pub(crate) engine: EngineChoice,
     pde_quality: PdeQuality,
     dividend_tail: DividendTailMode,
-    vol_model: VolModelChoice,
+    pub(crate) vol_model: VolModelChoice,
     view_mode: SurfaceViewMode,
     sticky_rule: VolStickyRule,
     ssvi_term_structure: bool,
@@ -100,7 +101,7 @@ struct ComputeParams {
     time_advance: f64,
     time_max: f64,
     rate_shift_bps: f64,
-    grid_steps: usize,
+    pub(crate) grid_steps: usize,
 }
 
 impl ComputeParams {
@@ -124,7 +125,7 @@ impl ComputeParams {
         }
     }
 
-    fn overlay_axis_mode(self) -> AxisMode {
+    pub(crate) fn overlay_axis_mode(self) -> AxisMode {
         if self.vol_model == VolModelChoice::DupireLocalVol {
             match self.view_mode {
                 SurfaceViewMode::ImpliedVol => AxisMode::StrikeVsMaturity,
@@ -214,7 +215,7 @@ pub struct RiskVizApp {
     dividend_drafts: Vec<DividendDraft>,
     portfolio_manager: PortfolioManager,
     show_portfolio_manager: bool,
-    portfolio: Portfolio,
+    portfolio: Arc<Portfolio>,
     start_greeks: Greeks,
     compute: ComputeParams,
     display: DisplayOptions,
@@ -222,7 +223,12 @@ pub struct RiskVizApp {
     playing_time: bool,
     time_play_speed: f64,
     camera: OrbitCamera,
+    worker: ComputeWorker,
+    latest_job_id: u64,
+    completed_job_id: u64,
     surface: RiskSurface,
+    surface_axis_mode: AxisMode,
+    surface_market: MarketData,
     mesh: Arc<SurfaceMesh>,
     mesh_gen: u64,
     last_lv_diag: Option<LocalVolDiagnostics>,
@@ -249,7 +255,7 @@ impl RiskVizApp {
     ///
     /// # Errors
     /// Returns an error string if the initial reference market/portfolio fails validation.
-    pub fn try_new() -> Result<Self, String> {
+    pub fn try_new(egui_ctx: egui::Context) -> Result<Self, String> {
         let base_market = reference_market().map_err(|e| e.to_string())?;
         let dividend_drafts = DividendDraft::from_schedule(&base_market.dividends);
         let compute = ComputeParams::default();
@@ -260,9 +266,11 @@ impl RiskVizApp {
             build_effective_market(&base_market, compute).map_err(|e| e.to_string())?;
         let mut portfolio_manager = PortfolioManager::from_exotic_reference(&init_market, pde_cfg)
             .map_err(|e| e.to_string())?;
-        let portfolio = portfolio_manager
-            .build_portfolio(&init_market, engine)
-            .map_err(|e| e.to_string())?;
+        let portfolio = Arc::new(
+            portfolio_manager
+                .build_portfolio(&init_market, engine)
+                .map_err(|e| e.to_string())?,
+        );
         let start_greeks =
             price_portfolio_with_engine(&portfolio, &init_market, TimeAdvance::ZERO, engine)
                 .map_err(|e| e.to_string())?;
@@ -273,6 +281,9 @@ impl RiskVizApp {
         let mesh_t0 = Instant::now();
         let mesh = Arc::new(build_surface_mesh(&surface, display.mesh_options));
         let mesh_ms = mesh_t0.elapsed().as_secs_f64() * 1e3;
+        let worker = ComputeWorker::try_new(egui_ctx)?;
+        let surface_axis_mode = compute.overlay_axis_mode();
+        let surface_market = init_market.clone();
 
         Ok(Self {
             base_market,
@@ -288,7 +299,12 @@ impl RiskVizApp {
             playing_time: false,
             time_play_speed: 0.20,
             camera: OrbitCamera::default(),
+            worker,
+            latest_job_id: 0,
+            completed_job_id: 0,
             surface,
+            surface_axis_mode,
+            surface_market,
             mesh,
             mesh_gen: 1,
             last_lv_diag,
@@ -324,18 +340,60 @@ impl RiskVizApp {
         }
     }
 
-    fn recompute_start_greeks(&mut self) {
+    fn is_computing(&self) -> bool {
+        self.latest_job_id > self.completed_job_id
+    }
+
+    fn enqueue_compute(&mut self, recompute_greeks: bool) {
         if !self.sync_effective_market() {
             return;
         }
-        match price_portfolio_with_engine(
-            &self.portfolio,
-            &self.effective_market,
-            TimeAdvance::ZERO,
-            self.core_engine(),
-        ) {
-            Ok(g) => self.start_greeks = g,
-            Err(err) => self.last_error = Some(err.to_string()),
+        self.latest_job_id = self.latest_job_id.saturating_add(1);
+        self.worker.submit(ComputeRequest {
+            job_id: self.latest_job_id,
+            portfolio: Arc::clone(&self.portfolio),
+            market: self.effective_market.clone(),
+            params: self.compute,
+            engine: self.core_engine(),
+            mesh_options: self.display.mesh_options,
+            recompute_greeks,
+        });
+    }
+
+    fn poll_worker(&mut self) {
+        let mut latest_surface_result: Option<Result<ReadySurface, String>> = None;
+        for resp in self.worker.drain_responses() {
+            self.completed_job_id = self.completed_job_id.max(resp.job_id);
+            if let Some(greeks_res) = resp.start_greeks {
+                match greeks_res {
+                    Ok(g) => self.start_greeks = g,
+                    Err(err) => self.last_error = Some(err),
+                }
+            }
+            latest_surface_result = Some(resp.surface_result);
+        }
+
+        if let Some(surface_res) = latest_surface_result {
+            match surface_res {
+                Ok(ready) => {
+                    self.surface = ready.surface;
+                    self.surface_axis_mode = ready.axis_mode;
+                    self.surface_market = ready.market;
+                    self.last_lv_diag = ready.lv_diag;
+                    self.last_compute_ms = ready.compute_ms;
+                    self.last_error = None;
+                    if ready.mesh_options == self.display.mesh_options {
+                        self.mesh = ready.mesh;
+                        self.last_mesh_ms = ready.mesh_ms;
+                        self.mesh_gen = self.mesh_gen.saturating_add(1);
+                    } else {
+                        self.rebuild_mesh();
+                    }
+                }
+                Err(err) => {
+                    self.last_error = Some(err);
+                }
+            }
         }
     }
 
@@ -354,32 +412,8 @@ impl RiskVizApp {
             .build_portfolio(&self.effective_market, engine)
         {
             Ok(portfolio) => {
-                self.portfolio = portfolio;
-                self.recompute_start_greeks();
-                self.recompute_surface();
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
-        }
-    }
-
-    fn recompute_surface(&mut self) {
-        if !self.sync_effective_market() {
-            return;
-        }
-        self.last_lv_diag = compute_lv_diagnostics(&self.effective_market, self.compute);
-        match compute_surface(
-            &self.portfolio,
-            &self.effective_market,
-            self.compute,
-            self.core_engine(),
-        ) {
-            Ok((surface, compute_ms)) => {
-                self.surface = surface;
-                self.last_compute_ms = compute_ms;
-                self.last_error = None;
-                self.rebuild_mesh();
+                self.portfolio = Arc::new(portfolio);
+                self.enqueue_compute(true);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -429,11 +463,11 @@ impl RiskVizApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Risk Landscape");
             let subtitle = if self.compute.vol_model == VolModelChoice::DupireLocalVol {
-                "1D PDE + Dupire Local Vol · M4"
+                "1D PDE + Dupire Local Vol · SIMD"
             } else if self.effective_use_pde() {
-                "1D PDE (CN + Rannacher) · M3"
+                "1D PDE (CN + Rannacher) · SIMD"
             } else {
-                "Analytic Black-Scholes · M1/M2"
+                "Analytic Black-Scholes (SoA)"
             };
             ui.label(
                 egui::RichText::new(subtitle)
@@ -506,10 +540,7 @@ impl RiskVizApp {
                 || (self.compute.ssvi_eta - prev_compute.ssvi_eta).abs() > 1e-9
                 || (self.compute.ssvi_gamma - prev_compute.ssvi_gamma).abs() > 1e-9
                 || (self.compute.rate_shift_bps - prev_compute.rate_shift_bps).abs() > 1e-9;
-            if greeks_changed {
-                self.recompute_start_greeks();
-            }
-            self.recompute_surface();
+            self.enqueue_compute(greeks_changed);
         } else if self.display.mesh_options != prev_mesh_options {
             self.rebuild_mesh();
         }
@@ -1063,6 +1094,12 @@ impl RiskVizApp {
                 self.surface.nx(),
                 self.surface.ny(),
             ));
+            if self.is_computing() {
+                ui.colored_label(
+                    Color32::from_rgb(245, 190, 75),
+                    egui::RichText::new("Updating...").monospace(),
+                );
+            }
 
             ui.separator();
 
@@ -1155,14 +1192,14 @@ impl RiskVizApp {
             rect,
             camera: &self.camera,
             surface: &self.surface,
-            axis_mode: self.compute.overlay_axis_mode(),
+            axis_mode: self.surface_axis_mode,
             height_scale: self.display.mesh_options.height_scale,
             display_scale: self.mesh.display_scale,
         };
         if self.display.show_ref_grid {
             draw_3d_axis_labels(ui, &overlay_ctx);
         }
-        draw_start_point_marker(ui, &overlay_ctx, &self.effective_market);
+        draw_start_point_marker(ui, &overlay_ctx, &self.surface_market);
         draw_viewport_overlay(ui, rect, &self.surface, self.mesh.display_scale);
     }
 
@@ -1224,6 +1261,8 @@ impl RiskVizApp {
 
 impl eframe::App for RiskVizApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_worker();
+
         let now = Instant::now();
         let dt_ms = now.duration_since(self.last_frame_instant).as_secs_f64() * 1e3;
         self.last_frame_instant = now;
@@ -1245,7 +1284,7 @@ impl eframe::App for RiskVizApp {
                 } else {
                     self.compute.time_advance = next_t;
                 }
-                self.recompute_surface();
+                self.enqueue_compute(false);
             }
             ui.ctx().request_repaint();
         }
@@ -1310,7 +1349,7 @@ fn build_effective_market(
     Ok(market)
 }
 
-fn compute_lv_diagnostics(
+pub(crate) fn compute_lv_diagnostics(
     market: &MarketData,
     params: ComputeParams,
 ) -> Option<LocalVolDiagnostics> {
@@ -1330,7 +1369,7 @@ fn compute_lv_diagnostics(
     Some(lv.diagnose(spot_axis, time_axis))
 }
 
-fn compute_surface(
+pub(crate) fn compute_surface(
     portfolio: &Portfolio,
     market: &MarketData,
     params: ComputeParams,

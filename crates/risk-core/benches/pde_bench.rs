@@ -209,6 +209,7 @@ fn bench_pde_local_vol(c: &mut Criterion) {
     );
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_pde_local_vol_ui_paths(c: &mut Criterion) {
     let interactive = PdeConfig::interactive();
     let lv_market = reference_local_vol_market().unwrap();
@@ -289,6 +290,7 @@ fn bench_pde_local_vol_ui_paths(c: &mut Criterion) {
         });
     });
 
+    let cfg_sd = interactive.with_sticky_rule(VolStickyRule::StickyDelta);
     let mut group = c.benchmark_group("pde_local_vol_heavy");
     group.sample_size(10);
 
@@ -299,6 +301,32 @@ fn bench_pde_local_vol_ui_paths(c: &mut Criterion) {
                 black_box(&lv_market),
                 black_box(&spot_vs_vol),
                 black_box(RiskMetric::Gamma),
+                black_box(cfg_ss),
+            )
+            .unwrap()
+        });
+    });
+
+    group.bench_function("spot_vs_vol_100x100_gamma_sticky_delta", |b| {
+        b.iter(|| {
+            evaluate_pde_surface(
+                black_box(&lv_pf),
+                black_box(&lv_market),
+                black_box(&spot_vs_vol),
+                black_box(RiskMetric::Gamma),
+                black_box(cfg_sd),
+            )
+            .unwrap()
+        });
+    });
+
+    group.bench_function("spot_vs_vol_100x100_vanna_sticky_strike", |b| {
+        b.iter(|| {
+            evaluate_pde_surface(
+                black_box(&lv_pf),
+                black_box(&lv_market),
+                black_box(&spot_vs_vol),
+                black_box(RiskMetric::Vanna),
                 black_box(cfg_ss),
             )
             .unwrap()
